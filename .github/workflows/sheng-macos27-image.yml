@@ -1,0 +1,578 @@
+name: sheng macOS 27.3 image
+
+# Builds the complete Xiaomi Pad 6S Pro (sheng / SM8550) macOS 27.3 (26C5035r) image set on a
+# GitHub macOS runner and uploads it as artifacts. It never talks to a device: no fastboot, no
+# adb, no flashing, no boot.
+#
+# This workflow lives in its own repository and checks the three UniXNU repositories out by name,
+# so no fork is needed. board.toml has [package] unixnu = "../UniXNU", so the checkouts must stay
+# siblings: UniXNU, UniXNU-sheng, uefi-sheng.
+#
+# Apple tooling that a Windows or Linux host cannot supply:
+#   xcrun --sdk macosx clang -target arm64e-apple-macos27.0 + codesign  (payload boot shim, Metal plugin)
+#   hdiutil / diskutil / ditto                                        (Data seed, userdata root image)
+#   /usr/bin/aea + blacktop/tap/ipsw                                  (the system image ships AEA encrypted)
+
+on:
+  workflow_dispatch:
+    inputs:
+      xcode:
+        description: Xcode version on the macos-26 image
+        type: string
+        default: "26.6"
+      core_ref:
+        description: UniXNU/UniXNU commit (the kernel, patches and GPU stack)
+        type: string
+        default: "137740473de6ce9026484f69eb3c5d1703cf77ee"
+      device_ref:
+        description: UniXNU/UniXNU-sheng commit (board.toml and the sheng drivers)
+        type: string
+        default: "9a69dc2de2a8aade744b2187693e9c69c03625a0"
+      uefi_ref:
+        description: UniXNU/uefi-sheng commit (SILICIUM_UEFI.fd)
+        type: string
+        default: "4e782bdcb040f3e5b1754b7f11f28a75e1a98871"
+      unique_chip_id:
+        description: Platform seed for the device tree (8 hex digits)
+        type: string
+        default: b714917c
+      build_userdata:
+        description: Also build userdata-root.img (about 16.4 GiB); requires the full root policies
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sheng-macos27-image-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+  HOMEBREW_NO_ENV_HINTS: "1"
+  GITHUB_TOKEN: ${{ github.token }}
+  CORE_REF: ${{ inputs.core_ref }}
+  DEVICE_REF: ${{ inputs.device_ref }}
+  UEFI_REF: ${{ inputs.uefi_ref }}
+  OS_PROFILE: macos-27
+  # out/<board>/<resolved profile>/<defconfig without _defconfig>
+  WORK: UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos
+  BUILD_USERDATA: ${{ inputs.build_userdata }}
+  UNIXNU_IPSW_JOBS: "16"
+  UNIXNU_UNIQUE_CHIP_ID: ${{ inputs.unique_chip_id }}
+  UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  image:
+    # macos-26 is arm64 and carries the Xcode 26 line the payload is built with.
+    runs-on: macos-26
+    timeout-minutes: 360
+    steps:
+      - name: Select Xcode
+        env:
+          XCODE_INPUT: ${{ inputs.xcode }}
+        run: |
+          set -euo pipefail
+          wanted="/Applications/Xcode_${XCODE_INPUT}.app"
+          if [ ! -d "$wanted" ]; then
+            wanted=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -n 1)
+            echo "::warning::Xcode ${XCODE_INPUT} is not on this image; using ${wanted}"
+          fi
+          [ -d "$wanted" ] || { echo "::error::no Xcode under /Applications"; exit 1; }
+          echo "DEVELOPER_DIR=$wanted/Contents/Developer" >> "$GITHUB_ENV"
+          echo "XCODE_PATH=$wanted" >> "$GITHUB_ENV"
+          echo "XCODE_VERSION=$("$wanted/Contents/Developer/usr/bin/xcodebuild" -version | head -n 1 | awk '{print $2}')" >> "$GITHUB_ENV"
+          sudo xcode-select -s "$wanted" 2>/dev/null || true
+          "$wanted/Contents/Developer/usr/bin/xcodebuild" -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Report and free disk
+        run: |
+          set -euo pipefail
+          echo "before:"; df -g /
+          # The build overlaps an 11.4 GiB AEA archive with its plaintext, the Data seed, the
+          # kernel/mesa build tree and a 16.4 GiB userdata image. The other Xcodes and the
+          # simulator runtimes are the largest free block on the image.
+          for app in /Applications/Xcode_*.app; do
+            [ -e "$app" ] || continue
+            [ "$app" = "$XCODE_PATH" ] && continue
+            echo "removing $app"
+            sudo rm -rf "$app"
+          done
+          sudo rm -rf /Library/Developer/CoreSimulator/Profiles/Runtimes 2>/dev/null || true
+          sudo rm -rf /Library/Developer/CoreSimulator/Volumes 2>/dev/null || true
+          rm -rf "$HOME/Library/Developer/CoreSimulator/Caches" "$HOME/Library/Developer/CoreSimulator/Devices" 2>/dev/null || true
+          brew cleanup -s >/dev/null 2>&1 || true
+          rm -rf "$HOME/Library/Caches/Homebrew" 2>/dev/null || true
+          echo "after:"; df -g /
+          free=$(df -g / | awk 'NR==2 {print $4}')
+          echo "free: ${free} GiB"
+          if [ "$free" -lt 45 ]; then
+            echo "::error::only ${free} GiB free; the full run needs about 80 GiB. Dispatch with build_userdata=false, or use a larger runner."
+            exit 1
+          elif [ "$free" -lt 70 ]; then
+            echo "::warning::only ${free} GiB free; build_userdata=true may run out of space"
+          fi
+
+      - name: Check out the core
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ inputs.core_ref }}
+          path: UniXNU
+          submodules: recursive
+
+      - name: Check out the device repository
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: ${{ inputs.device_ref }}
+          path: UniXNU-sheng
+          submodules: recursive
+
+      - name: Check out the firmware
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: ${{ inputs.uefi_ref }}
+          path: uefi-sheng
+          submodules: false
+
+      - name: Record the checked out revisions
+        run: |
+          set -euo pipefail
+          for repo in UniXNU UniXNU-sheng uefi-sheng; do
+            printf '%-14s %s\n' "$repo" "$(git -C "$repo" rev-parse HEAD)"
+          done
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Restore build inputs
+        id: build-cache
+        uses: actions/cache/restore@v4
+        with:
+          key: sheng-img-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: sheng-img-${{ runner.os }}-
+          path: |
+            UniXNU/out/feeds
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/gpu-reference
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/mesa-work
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/adreno-metal-bridge
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/m2v-target
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/mesa-tu-macos27
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr
+            UniXNU-sheng/drivers/Ath12kWifi/deps
+            UniXNU-sheng/.cache/firmware
+
+      - name: Refresh pinned translator checkout
+        run: |
+          python3 - <<'PYTHON'
+          import hashlib, json, shutil, subprocess
+          from pathlib import Path
+          core = Path('UniXNU')
+          pin = json.loads((core / 'scripts/data/gpu-metal-vulkan-inputs.json').read_text())['translator']['commit']
+          source = core / 'out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/gpu-reference/metal2vulkan'
+          signature = hashlib.sha256((pin + '\n').encode() + (core / 'scripts/build-adreno-metal-bridge.py').read_bytes() + b''.join(path.read_bytes() for path in sorted((core / 'drivers/AdrenoMetal/bridge/patches').glob('*.patch')))).hexdigest()
+          stamp = source.with_name('unixnu-translator-patch.sha256')
+          if source.exists():
+              actual = subprocess.check_output(['git', '-C', str(source), 'rev-parse', 'HEAD'], text=True).strip()
+              if actual != pin or not stamp.exists() or stamp.read_text().strip() != signature:
+                  print(f'discarding translator checkout at {actual} (pin {pin})')
+                  shutil.rmtree(source)
+          stamp.parent.mkdir(parents=True, exist_ok=True)
+          stamp.write_text(signature + '\n')
+          PYTHON
+
+      - name: Install build tools
+        run: |
+          set -euo pipefail
+          brew install dtc llvm lld llvm@22 lld@22 cmake mtools ninja glslang shaderc \
+            spirv-tools bison pkgconf rustup unifdef openssl@3 zstd blacktop/tap/ipsw
+          {
+            echo "$HOME/.cargo/bin"
+            echo "/opt/homebrew/opt/bison/bin"
+          } >> "$GITHUB_PATH"
+          python3 - <<'PYTHON'
+          import os
+          from pathlib import Path
+          toolchain = Path('uefi-toolchain').resolve()
+          toolchain.mkdir(exist_ok=True)
+          for name in ('clang', 'llvm-lib', 'llvm-rc', 'lld-link'):
+              package = 'lld@22' if name == 'lld-link' else 'llvm@22'
+              link = toolchain / name
+              if link.is_symlink() or link.exists():
+                  link.unlink()
+              link.symlink_to(Path('/opt/homebrew/opt') / package / 'bin' / name)
+          with Path(os.environ['GITHUB_ENV']).open('a') as output:
+              output.write('CLANG_BIN=' + str(toolchain) + '/\n')
+          PYTHON
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Identify kernel SDK cache
+        id: kernel-sdk
+        run: |
+          python3 - <<'PYTHON'
+          import hashlib, os, subprocess
+          from pathlib import Path
+          version = subprocess.check_output(['xcodebuild', '-version']) + subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-version'])
+          key = 'sheng-kernel-' + hashlib.sha256(version).hexdigest()[:16]
+          with Path(os.environ['GITHUB_OUTPUT']).open('a') as output:
+              output.write('key=' + key + '\n')
+          PYTHON
+
+      - name: Restore kernel compile records
+        id: kernel-cache
+        uses: actions/cache/restore@v4
+        with:
+          key: ${{ steps.kernel-sdk.outputs.key }}-${{ github.run_id }}
+          restore-keys: ${{ steps.kernel-sdk.outputs.key }}-
+          path: |
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/xnu-inputs.json
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/xnu-work
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/fakeroot
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/xnu
+
+      - name: Prepare lab credentials
+        run: |
+          set -euo pipefail
+          PASSWORD="${UNIXNU_LAB_PASSWORD:-}"
+          if [ -z "$PASSWORD" ]; then
+            PASSWORD=$(openssl rand -base64 32 | tr -dc 'A-Za-z0-9' | cut -c1-20)
+            echo "::add-mask::$PASSWORD"
+            echo "No UNIXNU_LAB_PASSWORD secret: generated a random administrator password for this run."
+            # A restored Data seed carries the previous run's password, so a run with its own
+            # random password must not reuse it. Drop it and let prepare-macos-install.py build
+            # a fresh seed; the kernel is rebuilt against the new Data volume UUID.
+            rm -f "$WORK/runtime/data.dbr"
+          fi
+          printf 'user: unixnu\npassword: %s\n' "$PASSWORD" > "$RUNNER_TEMP/LOGIN.txt"
+          chmod 600 "$RUNNER_TEMP/LOGIN.txt"
+          printf 'UNIXNU_LAB_PASSWORD=%s\n' "$PASSWORD" >> "$GITHUB_ENV"
+          echo "The image boots to the desktop as 'unixnu'; the password is in LOGIN.txt."
+
+      - name: Prepare the installation
+        run: |
+          set -euo pipefail
+          cd UniXNU
+          ./unixnu defconfig sheng_macos_defconfig -D ../UniXNU-sheng --os "$OS_PROFILE"
+          ./unixnu fetch --os "$OS_PROFILE"
+          ./unixnu ipsw info --os "$OS_PROFILE" | awk 'NR<=6'
+          # prepare-macos-install.py is the device repository's own first-install path: it extracts
+          # the proprietary files, assembles the tree, decrypts OS / SystemOS / App, makes the Data
+          # seed at runtime/data.dbr and signs one root policy per window. root_storage=false only
+          # reuses the checked-in policies and leaves userdata without its .vroot tables.
+          if [ "$BUILD_USERDATA" = true ]; then
+            python3 ../UniXNU-sheng/scripts/prepare-macos-install.py
+          else
+            python3 ../UniXNU-sheng/scripts/prepare-macos-install.py --reuse-policies
+          fi
+          df -g /
+
+      - name: Drop the AEA transport
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          cache = Path('UniXNU/out/ipsw/26C5035r')
+          dropped = kept = 0
+          for archive in sorted(cache.glob('*.dmg.aea')):
+              plain = archive.with_suffix('')
+              record = plain.with_suffix(plain.suffix + '.json')
+              origin = archive.with_suffix(archive.suffix + '.json')
+              if plain.is_file() and record.is_file() and origin.is_file():
+                  archive.unlink()
+                  dropped += 1
+                  print(f'dropped {archive.name}: {plain.stat().st_size >> 20} MiB plaintext and its records stay')
+              else:
+                  kept += 1
+                  print(f'::warning::keeping {archive.name}: the plaintext triple is incomplete')
+          print(f'{dropped} AEA archives dropped, {kept} kept')
+          PY
+          df -g /
+
+      - name: Build the images
+        id: build-images
+        run: |
+          set -euo pipefail
+          cd UniXNU-sheng
+          scripts/package.sh --os "$OS_PROFILE" --uefi ../uefi-sheng
+          df -g /
+
+      - name: Drop any remaining AEA archive
+        run: |
+          set -euo pipefail
+          rm -f UniXNU/out/ipsw/*/*.dmg.aea
+          df -g /
+
+      - name: Build the userdata root image
+        if: inputs.build_userdata
+        run: |
+          set -euo pipefail
+          cd UniXNU
+          python3 - <<'PY'
+          import subprocess, sys
+          sys.path.insert(0, 'scripts')
+          from unixnu.cli import parser
+          from unixnu.config import Context
+          ctx = Context(parser().parse_args(['build', 'userdata', '-D', '../UniXNU-sheng', '--os', 'macos-27']))
+          objects = []
+          for window in ctx.board['userdata']['windows']:
+              name = window['name']
+              table = ctx.tree / 'build' / f'verified-root-{name}' / 'hashes.bin'
+              if not table.is_file():
+                  raise SystemExit(f'missing {table}: the run needs the full root policies (build_userdata=true)')
+              objects += ['--object', f'{name}.vroot={table}']
+              print(f'root policy table {name}.vroot <- {table.name} ({table.stat().st_size} bytes)')
+          subprocess.run(['./unixnu', 'build', 'userdata', '--os', 'macos-27', *objects], check=True)
+          PY
+          df -g /
+
+      - name: Stage the image files
+        run: |
+          set -euo pipefail
+          STAGE="$RUNNER_TEMP/IMAGES"
+          rm -rf "$STAGE"; mkdir -p "$STAGE"
+          cp "$WORK/boot/boot.img" "$STAGE/boot.img"
+          cp "$WORK/payload/payload.img" "$STAGE/payload.img"
+          cp "$WORK/kernel/kernel.macho" "$STAGE/kernel.macho"
+          cp "$WORK/package.manifest.json" "$STAGE/package.manifest.json"
+          cp "$WORK/runtime/data.dbr" "$STAGE/data.dbr"
+          cp "$RUNNER_TEMP/LOGIN.txt" "$STAGE/LOGIN.txt"
+          cp "$WORK/tree/build/prime-list.txt" "$STAGE/prime-list.txt" 2>/dev/null || true
+          if [ -f "$WORK/userdata/userdata-root.json" ]; then
+            cp "$WORK/userdata/userdata-root.json" "$STAGE/userdata-root.json"
+          fi
+          python3 - "$STAGE" <<'PY'
+          import hashlib, json, os, platform, subprocess, sys
+
+          stage = sys.argv[1]
+
+          def digest(path):
+              h = hashlib.sha256()
+              with open(path, 'rb') as handle:
+                  for block in iter(lambda: handle.read(8 << 20), b''):
+                      h.update(block)
+              return h.hexdigest()
+
+          manifest = json.load(open(os.path.join(stage, 'package.manifest.json')))
+          record = {
+              'created': subprocess.check_output(['date', '-u', '+%Y-%m-%dT%H:%M:%SZ'], text=True).strip(),
+              'runner': os.environ.get('ImageOS', platform.platform()),
+              'xcode': os.environ.get('XCODE_VERSION'),
+              'core_ref': os.environ.get('CORE_REF'),
+              'device_ref': os.environ.get('DEVICE_REF'),
+              'uefi_ref': os.environ.get('UEFI_REF'),
+              'os_profile': manifest.get('os_profile'),
+              'configuration': manifest.get('configuration'),
+              'device': manifest.get('device'),
+              'unique_chip_id': os.environ.get('UNIXNU_UNIQUE_CHIP_ID'),
+              'kernel_command_line_bytes': manifest.get('kernel_command_line_bytes'),
+              'device_verified': False,
+              'booted': False,
+              'flashed': False,
+              'note': 'Built from public sources and never booted: this run contacts no device. '
+                      'The porting.toml device-verified flags are unchanged.',
+              'files': {},
+          }
+          for name in sorted(os.listdir(stage)):
+              path = os.path.join(stage, name)
+              if name == 'build-info.json' or not os.path.isfile(path):
+                  continue
+              record['files'][name] = {'bytes': os.path.getsize(path), 'sha256': digest(path)}
+          with open(os.path.join(stage, 'build-info.json'), 'w') as handle:
+              json.dump(record, handle, indent=2, sort_keys=True)
+              handle.write('\n')
+          print(json.dumps(record['files'], indent=2, sort_keys=True))
+          PY
+          ( cd "$STAGE" && shasum -a 256 -- * > SHA256SUMS )
+          ls -lh "$STAGE"
+          echo "STAGE=$STAGE" >> "$GITHUB_ENV"
+
+      - name: Collect the text logs
+        if: always()
+        run: |
+          set -euo pipefail
+          LOGS="$RUNNER_TEMP/build-logs"
+          rm -rf "$LOGS"; mkdir -p "$LOGS"
+          if [ -d UniXNU/out ]; then
+            find UniXNU/out -maxdepth 8 -name '*.log' -exec cp {} "$LOGS/" \; 2>/dev/null || true
+          fi
+          ls -lh "$LOGS" 2>/dev/null || true
+          echo "LOGS=$LOGS" >> "$GITHUB_ENV"
+
+      - name: Compress the userdata root image
+        if: inputs.build_userdata
+        run: |
+          set -euo pipefail
+          IMG="$WORK/userdata/userdata-root.img"
+          [ -f "$IMG" ] || { echo "::error::$IMG was not built"; exit 1; }
+          # The 11.4 GiB AEA archive and the decrypted copies are what the compressed image needs;
+          # the feeds and the tree stay for the cache save at the end.
+          rm -rf UniXNU/out/ipsw
+          df -g /
+          zstd -T0 -9 --long=27 -f "$IMG" -o "$RUNNER_TEMP/userdata-root.img.zst"
+          rm -f "$IMG"
+          size=$(stat -f%z "$RUNNER_TEMP/userdata-root.img.zst")
+          sum=$(shasum -a 256 "$RUNNER_TEMP/userdata-root.img.zst" | awk '{print $1}')
+          printf '%s  userdata-root.img.zst\n' "$sum" > "$RUNNER_TEMP/USERDATA.sha256"
+          printf 'This archive is the userdata root image after\n  zstd -T0 -9 --long=27\nIt must be decompressed before flashing.\n' > "$RUNNER_TEMP/USERDATA.txt"
+          echo "userdata zstd: $((size / 1024 / 1024 / 1024)) GiB ($size bytes)"
+          if [ "$size" -gt 9663676416 ]; then
+            echo "::warning::the compressed image is larger than 9 GiB and will be split into more than three parts"
+          fi
+          ls -lh "$RUNNER_TEMP/userdata-root.img.zst"
+          df -g /
+
+      - name: Split the compressed userdata image
+        if: inputs.build_userdata
+        run: |
+          set -euo pipefail
+          PARTS="$RUNNER_TEMP/userdata-parts"
+          rm -rf "$PARTS"; mkdir -p "$PARTS"
+          split -b 2000m "$RUNNER_TEMP/userdata-root.img.zst" "$PARTS/userdata-root.img.zst.part-"
+          rm -f "$RUNNER_TEMP/userdata-root.img.zst"
+          # Three 2 GiB parts per artifact keep every artifact under GitHub's 10 GB limit.
+          i=0; chunk=1
+          mkdir -p "$RUNNER_TEMP/userdata-chunk-1"
+          mv "$RUNNER_TEMP/USERDATA.sha256" "$RUNNER_TEMP/USERDATA.txt" "$RUNNER_TEMP/userdata-chunk-1/"
+          cat > "$RUNNER_TEMP/userdata-chunk-1/JOIN-THIS.txt" <<'TXT'
+          Join every part of every sheng-userdata-N artifact in N order, then:
+            cat userdata-root.img.zst.part-* > userdata-root.img.zst
+            shasum -a 256 -c USERDATA.sha256
+            zstd -d userdata-root.img.zst -o userdata-root.img
+          The image is the userdata partition as-is; the device repository's cycle script
+          expands it to the full partition geometry before flashing.
+          TXT
+          for part in "$PARTS"/*; do
+            mv "$part" "$RUNNER_TEMP/userdata-chunk-$chunk/"
+            i=$((i + 1))
+            if [ $((i % 3)) -eq 0 ]; then
+              chunk=$((chunk + 1))
+              mkdir -p "$RUNNER_TEMP/userdata-chunk-$chunk"
+            fi
+          done
+          rmdir "$RUNNER_TEMP/userdata-chunk-$chunk" 2>/dev/null || true
+          du -sh "$RUNNER_TEMP"/userdata-chunk-*
+          df -g /
+
+      - name: Upload the image files
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-macos27-images
+          path: ${{ runner.temp }}/IMAGES/*
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+
+      - name: Upload userdata part 1
+        if: inputs.build_userdata
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-userdata-1
+          path: ${{ runner.temp }}/userdata-chunk-1
+          if-no-files-found: ignore
+          retention-days: 3
+          compression-level: 0
+
+      - name: Upload userdata part 2
+        if: inputs.build_userdata
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-userdata-2
+          path: ${{ runner.temp }}/userdata-chunk-2
+          if-no-files-found: ignore
+          retention-days: 3
+          compression-level: 0
+
+      - name: Upload userdata part 3
+        if: inputs.build_userdata
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-userdata-3
+          path: ${{ runner.temp }}/userdata-chunk-3
+          if-no-files-found: ignore
+          retention-days: 3
+          compression-level: 0
+
+      - name: Upload the build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-macos27-logs
+          path: ${{ runner.temp }}/build-logs
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## sheng macOS 27.3 image"
+            echo
+            echo "| Item | Value |"
+            echo "| --- | --- |"
+            echo "| core | \`$CORE_REF\` |"
+            echo "| device | \`$DEVICE_REF\` |"
+            echo "| firmware | \`$UEFI_REF\` |"
+            echo "| profile | \`macos-27.3-26C5035r\` (Mac17,11 / k114cap) |"
+            echo "| platform seed | \`$UNIXNU_UNIQUE_CHIP_ID\` |"
+            echo "| userdata | $BUILD_USERDATA |"
+            echo
+            echo "**No device was contacted.** \`device_verified\`, \`booted\` and \`flashed\` are false in"
+            echo "\`build-info.json\`; nothing was written to \`porting.toml\`."
+            echo
+            echo "- \`sheng-macos27-images\`: \`boot.img\`, \`payload.img\`, \`kernel.macho\`, \`data.dbr\`,"
+            echo "  \`package.manifest.json\`, \`LOGIN.txt\` (user \`unixnu\` and its password),"
+            echo "  \`build-info.json\`, \`SHA256SUMS\`."
+            echo "- \`sheng-userdata-1..3\`: the zstd-compressed \`userdata-root.img\`; see"
+            echo "  \`JOIN-THIS.txt\` in part 1 for the join and decompress commands."
+            echo
+            echo "Artifacts are private to this repository and expire after 3 days."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save build inputs
+        if: always() && steps.build-images.outcome == 'success' && steps.build-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          key: sheng-img-${{ runner.os }}-${{ github.run_id }}
+          path: |
+            UniXNU/out/feeds
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/gpu-reference
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/mesa-work
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/adreno-metal-bridge
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/m2v-target
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/mesa-tu-macos27
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr
+            UniXNU-sheng/drivers/Ath12kWifi/deps
+            UniXNU-sheng/.cache/firmware
+
+      - name: Save kernel compile records
+        if: always() && steps.build-images.outcome == 'success' && steps.kernel-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          key: ${{ steps.kernel-sdk.outputs.key }}-${{ github.run_id }}
+          path: |
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/xnu-inputs.json
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/xnu-work
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/fakeroot
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/xnu
+
+      - name: Remove proprietary inputs
+        if: always()
+        run: |
+          rm -rf UniXNU/out/ipsw UniXNU/out/feeds UniXNU-sheng/.cache/firmware
+          rm -rf UniXNU/out/*/*/*/tree/.cache/firmware
+          rm -f "$RUNNER_TEMP/data.dbr" "$RUNNER_TEMP/LOGIN.txt"
+          df -g / || true
