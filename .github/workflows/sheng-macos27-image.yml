@@ -267,6 +267,26 @@ jobs:
           ./unixnu defconfig sheng_macos_defconfig -D ../UniXNU-sheng --os "$OS_PROFILE"
           ./unixnu fetch --os "$OS_PROFILE"
           ./unixnu ipsw info --os "$OS_PROFILE" | awk 'NR<=6'
+          # freebsd-src's releng/15.1 head has moved past the commit the device repo locks, and
+          # fetch-sources.py clones by branch before checking the commit, so it aborts on drift.
+          # Seed deps/freebsd at the locked commit first; the script then accepts the checkout.
+          lock=../UniXNU-sheng/drivers/Ath12kWifi/tools/source-lock.json
+          dep=../UniXNU-sheng/drivers/Ath12kWifi/deps/freebsd
+          want=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["freebsd"]["commit"])' "$lock")
+          have=$(git -C "$dep" rev-parse HEAD 2>/dev/null || true)
+          if [ "$have" = "$want" ]; then
+            echo "freebsd source already at $want"
+          else
+            rm -rf "$dep"
+            mkdir -p "$dep"
+            git -C "$dep" init -q
+            git -C "$dep" remote add origin https://github.com/freebsd/freebsd-src.git
+            git -C "$dep" sparse-checkout init --cone
+            git -C "$dep" sparse-checkout set sys/compat/linuxkpi sys/net80211 sys/sys
+            git -C "$dep" fetch --depth 1 --filter=blob:none origin "$want"
+            git -C "$dep" checkout --detach FETCH_HEAD
+            echo "freebsd source seeded at $(git -C "$dep" rev-parse HEAD)"
+          fi
           # prepare-macos-install.py is the device repository's own first-install path: it extracts
           # the proprietary files, assembles the tree, decrypts OS / SystemOS / App, makes the Data
           # seed at runtime/data.dbr and signs one root policy per window. root_storage=false only
