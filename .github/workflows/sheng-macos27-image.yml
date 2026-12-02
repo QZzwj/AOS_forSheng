@@ -320,6 +320,28 @@ jobs:
           PY
           df -g /
 
+      - name: Disable the panic screen
+        run: |
+          set -euo pipefail
+          # The kernel keeps 0xb00 bytes of zero padding behind the entry-probe caves. Stage 1
+          # (92 B) and stage 2 (96 B) leave 0xa40 B for the panic renderer, and the current
+          # clang -Oz output is 0xa4f B: 15 B over, so patch-xnu-entry-probe.py refuses to patch
+          # and the payload stage aborts. The renderer is a diagnostic; this build keeps both
+          # boot-progress bars and drops the panic text screen. The device kernel is not a
+          # source-crypto kernel, so the sealing step inside the same branch does not apply.
+          # Re-enable by deleting this step once upstream widens the padding.
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path('UniXNU-sheng/board.toml')
+          text = path.read_text()
+          old = '"panic_screen" = true'
+          if text.count(old) != 1:
+              raise SystemExit('board.toml does not carry exactly one "panic_screen" = true')
+          path.write_text(text.replace(old, '"panic_screen" = false', 1))
+          print('panic_screen disabled for this build')
+          PY
+          grep -n 'panic_screen' UniXNU-sheng/board.toml
+
       - name: Build the images
         id: build-images
         run: |
