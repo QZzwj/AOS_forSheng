@@ -136,6 +136,33 @@ jobs:
           path: UniXNU-sheng
           submodules: recursive
 
+      - name: Keep the bootloader reboot reason clear on a normal boot
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          # boot_reset_arm() marks the PMIC SDAM reboot-reason cell (byte 0x48, bits 7:1,
+          # bootloader = 2) whenever the inherited watchdog argument or autoreset=<s> is on
+          # the command line. The macOS profile passes the inherited watchdog argument on
+          # every boot, so the cell stayed marked after a clean start and ABL read the
+          # reason as 2 on the next one: "BootReason:2 / Fastboot=1 / Launching fastboot"
+          # instead of the system. A restart from macOS therefore always ended in fastboot,
+          # while "fastboot reboot" (cell already clear) booted normally. The mark exists
+          # for unattended runs, where any later restart, the timed one or a watchdog bite,
+          # must return to fastboot: keep it for autoreset, drop it for a normal boot. The
+          # inherited 30 s gunyah watchdog is still taken over and pinged.
+          path = Path('UniXNU-sheng/package/BootLog.c')
+          text = path.read_text()
+          before = 'if (&boot_reset_mark_bootloader) boot_reset_mark_bootloader(boot_log_reset_mark'
+          after = 'if (autoreset && &boot_reset_mark_bootloader) boot_reset_mark_bootloader(boot_log_reset_mark'
+          if text.count(before) != 1:
+              raise SystemExit(str(path) + ': expected one mark call, found ' + str(text.count(before)))
+          path.write_text(text.replace(before, after))
+          print(str(path) + ': reboot-reason cell is marked only for autoreset runs')
+          PY
+          git -C UniXNU-sheng diff --stat
+
       - name: Check out the firmware
         uses: actions/checkout@v4
         with:
