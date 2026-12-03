@@ -1,5 +1,5 @@
 diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
-index d35395a..d866023 100644
+index d35395a..2d72eaa 100644
 --- a/NativeLegacyDisplay.cpp
 +++ b/NativeLegacyDisplay.cpp
 @@ -1,6 +1,7 @@
@@ -103,7 +103,7 @@ index d35395a..d866023 100644
              __atomic_store_n(&gDirectDisplay,nullptr,__ATOMIC_RELEASE);
              d->fenceFor=nullptr;d->fenceTarget=0;d->fenceSince=0;d->fenceCaptured=false;d->fenceSlow=false;d->traceGpuComplete=false;
              d->timedKickDeferred=false;
-@@ -1509,6 +1546,59 @@ public:
+@@ -1509,6 +1546,60 @@ public:
          } while(rekick && !transferred);
          kicking=false;
      }
@@ -152,7 +152,8 @@ index d35395a..d866023 100644
 +                    entry.refused=true;forwardFailures=forwardFailures+1;continue;
 +                }
 +            }
-+            native_legacy_forward_rows(entry.map->getVirtualAddress(),pixels,stride,rowBytes,height);
++            native_legacy_forward_rows(reinterpret_cast<void *>(entry.map->getVirtualAddress()),
++                pixels,stride,rowBytes,height);
 +            // WindowServer may map its surfaces write-combined: clean the cached
 +            // copy to memory so its reads see it and no dirty line written back
 +            // later can overwrite what it draws next.
@@ -163,7 +164,7 @@ index d35395a..d866023 100644
      void kickOnce() {
          unsigned enabled=0;PE_parse_boot_argn("offline-legacy-transfer",&enabled,sizeof(enabled));
          stat(1);
-@@ -1530,9 +1620,37 @@ public:
+@@ -1530,9 +1621,37 @@ public:
          // The owned GPU instrument completes its work before submission.
          // The separate original software-renderer experiment uses completed
          // synchronous CPU surfaces, with no GPU or display fence fabricated.
@@ -204,7 +205,7 @@ index d35395a..d866023 100644
              // Validated blank swap (all layers disabled over black): solid-fill the actual GOP.
              PE_Video blank={};
              uint32_t bw=0,bh=0;getDisplayDimensions(&bw,&bh);
-@@ -1560,16 +1678,19 @@ public:
+@@ -1560,16 +1679,19 @@ public:
              finishTransfer(request,false,mach_absolute_time());
              return;
          }
@@ -231,7 +232,7 @@ index d35395a..d866023 100644
             PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() ||
             video.v_width!=width || video.v_height!=height || video.v_depth!=32 || video.v_rotate ||
             !native_legacy_surface_bounds(width,height,video.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {
-@@ -1590,7 +1711,7 @@ public:
+@@ -1590,7 +1712,7 @@ public:
              if((tick++&31)==0) {
                  uint16_t pixel[4]={};
                  IOMemoryDescriptor *descriptor=OSDynamicCast(IOMemoryDescriptor,memory);
@@ -240,7 +241,7 @@ index d35395a..d866023 100644
                  if(descriptor && offset+8<=descriptor->getLength() && descriptor->readBytes(offset,pixel,8)==8) {
                      native_legacy_center_half[0]=(uint64_t)pixel[0]|(uint64_t)pixel[1]<<16|(uint64_t)pixel[2]<<32|(uint64_t)pixel[3]<<48;
                      native_legacy_center_half[1]=native_legacy_center_half[1]+1;
-@@ -1606,7 +1727,7 @@ public:
+@@ -1606,7 +1728,7 @@ public:
              }
              obsSet(6,format);obsSet(7,planes);
          }
@@ -249,7 +250,7 @@ index d35395a..d866023 100644
              const int slot=directSlot(surface,memory);
              if(!gpuWrote(request,slot>=0?&directSlots[slot]:nullptr,&pendingE1)) {transferred=true;return;}
              if(slot>=0) {
-@@ -1640,7 +1761,7 @@ public:
+@@ -1640,7 +1762,7 @@ public:
          directToBoot();
          noteScanTaken(request,&scanBlank);
          stat(7);note(7,-1,request);
@@ -258,7 +259,7 @@ index d35395a..d866023 100644
              // The GPU writes the scanout memory behind the CPU's back: the differential copy's picture of it is stale from now on.
              native_legacy_swap_stage(1);countFormat(half?7:6);
              obsPath(half?3:2);
-@@ -1665,11 +1786,18 @@ public:
+@@ -1665,11 +1787,18 @@ public:
          if(half) {
              if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
              uint64_t copyStart;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyStart));
@@ -279,7 +280,7 @@ index d35395a..d866023 100644
              {uint64_t copyEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,length);}
              shadowValid=false;OSSafeReleaseNULL(source);transferred=true;countFormat(9);
              obsPath(5);
-@@ -1677,9 +1805,15 @@ public:
+@@ -1677,9 +1806,15 @@ public:
              finishTransfer(request,false,mach_absolute_time());
              return;
          }
@@ -298,7 +299,7 @@ index d35395a..d866023 100644
              OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
          }
          if(!native_legacy_prepare_scanout()) {
-@@ -1687,7 +1821,18 @@ public:
+@@ -1687,7 +1822,18 @@ public:
          }
          uint64_t copyStart;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyStart));
          uint64_t stored=UINT64_MAX;
@@ -318,7 +319,7 @@ index d35395a..d866023 100644
              // Store only what changed since the previous frame (the scanout memory is slow device memory).
              uint64_t need=(uint64_t)width*height*4;
              // Differential copy is opt-in (fb-diff=1): on hardware it reads the whole source every frame and was not faster
-@@ -1702,7 +1847,7 @@ public:
+@@ -1702,7 +1848,7 @@ public:
                      source->getLength(),sourceStride,width,height,shadow,shadowValid);
              if(stored!=UINT64_MAX)shadowValid=true;
          }
@@ -327,7 +328,7 @@ index d35395a..d866023 100644
              shadowValid=false;
              if(!native_legacy_copy_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
                  bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),
-@@ -1712,6 +1857,8 @@ public:
+@@ -1712,6 +1858,8 @@ public:
              stored=length;
          }
          __asm__ volatile("dsb sy" ::: "memory");
@@ -336,7 +337,7 @@ index d35395a..d866023 100644
          {uint64_t copyEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,stored);}
          OSSafeReleaseNULL(source);transferred=true;countFormat(8);obsPath(4);
          native_legacy_transfer_observed(kIOReturnSuccess,request,length);
-@@ -1936,55 +2083,75 @@ public:
+@@ -1936,55 +2084,75 @@ public:
  #endif
      bool validateSwap(const OriginalLegacySwapRequest *request) override {
          // Qualified original request fields are packed; use memcpy for each
