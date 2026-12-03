@@ -183,6 +183,47 @@ jobs:
           path: uefi-sheng
           submodules: false
 
+      # SEC stamps the PMIC SDAM reboot-reason cell with "bootloader" (2) on every entry, so any
+      # later reset - a plain macOS restart included - comes back up in fastboot instead of UEFI.
+      # Keep the watchdog and the read-back check, but leave the cell at the normal-boot reason.
+      - name: Keep the PMIC reboot reason on normal boot
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          path = Path('uefi-sheng/Platforms/Xiaomi/shengPkg/Library/ShengPlatformSecLib/ShengPlatformSecLib.c')
+          text = path.read_text()
+          pattern = re.compile(
+              r'Mark = br_set_bootloader \(\(volatile uint32_t \*\)\(UINTN\)0xc440000,\s*\n'
+              r'\s*\(volatile uint32_t \*\)\(UINTN\)0xc500000,\s*\n'
+              r'\s*&Arbiter, Found\.apid, &Before, &After\);')
+          if len(pattern.findall(text)) != 1:
+              raise SystemExit('ShengPlatformSecLib.c: expected exactly one br_set_bootloader call')
+          replacement = '''\
+          Mark = br_read8 ((volatile uint32_t *)(UINTN)0xc440000, &Arbiter, Found.apid,
+                               BR_REBOOT_CELL, &Before);
+              if (Mark == 0) {
+                After = (uint8_t)(Before & 1u);
+                if (After != Before) {
+                  Mark = br_write8 ((volatile uint32_t *)(UINTN)0xc500000, Found.apid,
+                                    BR_REBOOT_CELL, After);
+                  if (Mark == 0) {
+                    Mark = br_read8 ((volatile uint32_t *)(UINTN)0xc440000, &Arbiter, Found.apid,
+                                     BR_REBOOT_CELL, &Before);
+                    if (Mark == 0 && Before != After) {
+                      Mark = 40;
+                    }
+                  } else {
+                    Mark = 20 + Mark;
+                  }
+                }
+              }'''
+          path.write_text(pattern.sub(lambda match: replacement, text, count=1))
+          print('sheng SEC now leaves the PMIC reboot reason at normal boot')
+          PY
+          sed -n '12,52p' uefi-sheng/Platforms/Xiaomi/shengPkg/Library/ShengPlatformSecLib/ShengPlatformSecLib.c
+
       - name: Record the checked out revisions
         run: |
           set -euo pipefail
