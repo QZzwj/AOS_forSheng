@@ -139,9 +139,10 @@ jobs:
       # The stock board gives macOS a 6 GiB bootstrap window.  The current
       # firmware memory map describes the high DRAM bank as 0x8C0000000 +
       # 0x140000000 (5 GiB), so DarwinBoot cannot fit a 6 GiB window there.
-      # Keep the window inside the mapped bank: 4864 MiB ends at 0x980000000,
-      # below the next firmware reservation.  This is the same 4864 MiB
-      # configuration that reaches the macOS desktop on the 8 GiB sheng.
+      # Keep the window inside the mapped bank: 0x880000000 + 0x130000000
+      # ends at 0x9B0000000, below the high-bank end at 0xA00000000.  This is
+      # the same 4864 MiB configuration that reaches the macOS desktop on the
+      # 8 GiB sheng.
       - name: Fit the macOS window in the 5 GiB high bank
         run: |
           set -euo pipefail
