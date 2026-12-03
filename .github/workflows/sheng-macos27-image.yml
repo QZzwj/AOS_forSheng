@@ -136,6 +136,28 @@ jobs:
           path: UniXNU-sheng
           submodules: recursive
 
+      # The stock board gives macOS a 6 GiB bootstrap window.  The current
+      # firmware memory map describes the high DRAM bank as 0x8C0000000 +
+      # 0x140000000 (5 GiB), so DarwinBoot cannot fit a 6 GiB window there.
+      # Keep the window inside the mapped bank: 4864 MiB ends at 0x980000000,
+      # below the next firmware reservation.  This is the same 4864 MiB
+      # configuration that reaches the macOS desktop on the 8 GiB sheng.
+      - name: Fit the macOS window in the 5 GiB high bank
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path('UniXNU-sheng/board.toml')
+          text = path.read_text()
+          old = '"owned_memory_size" = "0x180000000"'
+          new = '"owned_memory_size" = "0x130000000"'
+          if text.count(old) != 1:
+              raise SystemExit(f'{path}: expected exactly one 6 GiB macOS window, found {text.count(old)}')
+          path.write_text(text.replace(old, new, 1))
+          print(f'{path}: macOS owned_memory_size -> 0x130000000 (4864 MiB)')
+          PY
+          grep -n 'owned_memory_size' UniXNU-sheng/board.toml
+
       - name: Patch the reboot-reason mark and the lab account
         run: |
           set -euo pipefail
