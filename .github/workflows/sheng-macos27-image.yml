@@ -224,6 +224,22 @@ jobs:
           git -C UniXNU/drivers/GopFramebuffer diff --stat
           git -C UniXNU-sheng diff --stat
 
+      # The macOS Data flush starts its heavy synchronous writes around 96-98 s of a boot. The UFS
+      # host used to look at the doorbell once: the controller retires the bit a moment after the
+      # response becomes visible, so the first look could still read it set, return kIOReturnBusy
+      # and poison the whole transport. From 110 s on APFS only saw "disk2s1: device is not ready"
+      # and cluster_push() failed with 16. Wait for the retirement, bounded at 200 ms, and only
+      # quarantine the host once that wait has proven the bit really is stuck. The same patch
+      # exports dbw=<retirements>/<longest us>/<poisoned> from native_ufs_stats_text(), so the next
+      # boot can be judged from a number instead of the screen.
+      - name: Retire the UFS doorbell before reusing a slot
+        run: |
+          set -euo pipefail
+          git -C UniXNU-sheng/drivers/ShengUfs apply --check "$GITHUB_WORKSPACE/builder/.github/patches/ufs-doorbell-retire.patch"
+          git -C UniXNU-sheng/drivers/ShengUfs apply "$GITHUB_WORKSPACE/builder/.github/patches/ufs-doorbell-retire.patch"
+          grep -n 'dbw=%llu/%lluus/%llu' UniXNU-sheng/drivers/ShengUfs/NativeUfs.cpp
+          git -C UniXNU-sheng/drivers/ShengUfs diff --stat
+
       # SEC stamps the PMIC SDAM reboot-reason cell with "bootloader" (2) on every entry, so any
       # later reset - a plain macOS restart included - comes back up in fastboot instead of UEFI.
       # Keep the watchdog and the read-back check, but leave the cell at the normal-boot reason.

@@ -1,0 +1,82 @@
+diff --git a/NativeUfs.cpp b/NativeUfs.cpp
+index eb796ee..daacb97 100644
+--- a/NativeUfs.cpp
++++ b/NativeUfs.cpp
+@@ -2576,7 +2576,8 @@ extern "C" void native_ufs_stats_text (char *out, size_t size)
+   }
+   snprintf (out, size, "UFS direct=%llu staged=%llu busy=%llu long=%c/%u pauses=%llu/%lluus spins=%llu/%lluus yields=%llu "
+             "done=%llu/%llu/%llu/%llu/%llu old=%llu/%x/%u takers=%u poison=%u/%x/%x irqs=%llu sleeps=%llu wakes=%llu/%lluus "
+-            "max=%lluus timeouts=%llu win=%llu/%lluM/%llums wait=%llu/%llums vb=%llu vt=%llu/%llu/%llu/%llu/%llu/%llu vtc=%llu/%llu",
++            "max=%lluus timeouts=%llu win=%llu/%lluM/%llums wait=%llu/%llums vb=%llu vt=%llu/%llu/%llu/%llu/%llu/%llu vtc=%llu/%llu "
++            "dbw=%llu/%lluus/%llu",
+             count (gDirectCommands), count (gStagedCommands), count (gBusyRetries), kind ? static_cast<char> (kind) : '-',
+             __atomic_load_n (&gStoreMaxBlocks, __ATOMIC_RELAXED), count (gWaitPauses), us (count (gWaitPauseTicks)),
+             static_cast<unsigned long long> (spins), us (spinTicks), count (gWaitYields), count (gWaitRange[0]), count (gWaitRange[1]),
+@@ -2586,7 +2587,8 @@ extern "C" void native_ufs_stats_text (char *out, size_t size)
+             count (native_ufs_irqs), count (native_ufs_irq_sleeps), count (gIrqWakes), us (count (gIrqWakeTicks)),
+             us (count (gIrqWakeMaxTicks)), count (gIrqTimeouts), count (gWindowRequests), count (gWindowBytes) >> 20,
+             us (count (gWindowTicks)) / 1000, count (gBounceWaits), us (count (gBounceWaitTicks)) / 1000, verified,
+-            vtHits, vtMisses, vtReads, vtEvictions, vtWaits, vtFailures, vtPages, vtWiredKiB);
++            vtHits, vtMisses, vtReads, vtEvictions, vtWaits, vtFailures, vtPages, vtWiredKiB, count (gDoorbellWaits),
++            us (count (gDoorbellWaitMaxTicks)), count (gDoorbellStuck));
+ }
+ 
+ void NativeUfsBlock::free ()
+diff --git a/RootCommands.h b/RootCommands.h
+index 3115036..ae7b5fb 100644
+--- a/RootCommands.h
++++ b/RootCommands.h
+@@ -92,6 +92,35 @@ static volatile uint64_t gDirectCommands = 0, gStagedCommands = 0;
+ static volatile uint64_t gSlotIssuedAt[kSlots] = {};
+ static volatile uint8_t gSlotOpcode[kSlots] = {};
+ 
++// A command's doorbell bit is retired by the controller, and the response can be visible in the UTRD a moment before the
++// bit clears. Reusing the slot inside that window used to poison the whole host on the first command of the macOS Data
++// flush (kIOReturnBusy, ~113 s of a boot, 2026-12-04). Wait for the retirement, bounded, and record it: the slot is only
++// reused once the controller has let go of its request list entry, and a bit that really is stuck still quarantines the
++// host, just after a wait that proves it.
++static constexpr uint32_t kDoorbellRetireUs = 200000;
++static volatile uint64_t gDoorbellWaits = 0, gDoorbellWaitTicks = 0, gDoorbellWaitMaxTicks = 0, gDoorbellStuck = 0;
++static bool hostDoorbellRetire (const UfsSlot &slot)
++{
++  if (!(read32 (gHost.hc, 0x58) & slot.bit)) return true;
++  const uint64_t started = mach_absolute_time ();
++  uint64_t deadline = 0;
++  clock_interval_to_deadline (kDoorbellRetireUs, kMicrosecondScale, &deadline);
++  while (read32 (gHost.hc, 0x58) & slot.bit) {
++    if (mach_absolute_time () >= deadline) {
++      __atomic_fetch_add (&gDoorbellStuck, 1, __ATOMIC_RELAXED);
++      return false;
++    }
++    IODelay (2);
++  }
++  const uint64_t ticks = mach_absolute_time () - started;
++  __atomic_fetch_add (&gDoorbellWaits, 1, __ATOMIC_RELAXED);
++  __atomic_fetch_add (&gDoorbellWaitTicks, ticks, __ATOMIC_RELAXED);
++  uint64_t longest = __atomic_load_n (&gDoorbellWaitMaxTicks, __ATOMIC_RELAXED);
++  while (ticks > longest &&
++         !__atomic_compare_exchange_n (&gDoorbellWaitMaxTicks, &longest, ticks, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) { }
++  return true;
++}
++
+ static IOReturn hostIssue (const UfsSlot &slot, uint32_t direction, uint32_t dataBytes, uint32_t timeoutUs, uint64_t *deadline,
+                            uint32_t *ocs, const UfsPrd *prd = nullptr, unsigned prds = 0, const void *buffer = nullptr)
+ {
+@@ -100,7 +129,7 @@ static IOReturn hostIssue (const UfsSlot &slot, uint32_t direction, uint32_t dat
+   if (!timeoutUs || dataBytes > (prds ? kXferMax : kDataMax) || (dataBytes & 3) ||
+       (dataBytes ? (direction != 1 && direction != 2) : direction != 0)) return kIOReturnBadArgument;
+   if (gHost.poisoned) return kIOReturnNotReady;
+-  if (read32 (gHost.hc, 0x58) & slot.bit) {
++  if (!hostDoorbellRetire (slot)) {
+     gHost.poisoned = true;
+     gHost.ready = false;
+     return recordTransport (kIOReturnBusy, *ocs);
+@@ -203,7 +232,7 @@ static bool hostClearUcd (const UfsSlot &slot)
+ {
+   if (gHost.poisoned) return false;
+   // Check before touching the command/response area, not just before ringing.
+-  if (read32 (gHost.hc, 0x58) & slot.bit) {
++  if (!hostDoorbellRetire (slot)) {
+     gHost.poisoned = true;
+     gHost.ready = false;
+     recordTransport (kIOReturnBusy, 15);
