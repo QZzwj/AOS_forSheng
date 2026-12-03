@@ -1,5 +1,5 @@
 diff --git a/package/BootLog.c b/package/BootLog.c
-index e71225e..30a3548 100644
+index e71225e..644dfa4 100644
 --- a/package/BootLog.c
 +++ b/package/BootLog.c
 @@ -91,6 +91,8 @@ extern volatile int native_hid_input_results[8] __attribute__((weak_import));
@@ -21,7 +21,18 @@ index e71225e..30a3548 100644
  
  // The export: boot_log_export_put takes the blob's pieces in order (any thread) and writes them through a staging buffer straight into
  // the half of the export region that does not hold the last complete blob; once the last piece is on the medium that blob becomes the
-@@ -3136,7 +3140,24 @@ static void writer(void *arg, wait_result_t result) {
+@@ -800,7 +804,9 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
+   // UFS command paths, completion waits and root window requests (ShengUfs README, Statistics).
+   LOG_AT("ufs stats");
+   if (&native_ufs_stats_text) {
+-    char row[400]; row[0] = 0;
++    // The line ends in dbw=/dbt= (the doorbell retire counters). At 400 bytes the tail is cut off once the sums grow, so the
++    // counters that name a failed command would be missing from the very export that needs them.
++    char row[1200]; row[0] = 0;
+     native_ufs_stats_text(row, sizeof row);
+     if (row[0]) at = put(out, at, cap, row, sizeof row);
+   }
+@@ -3136,7 +3142,24 @@ static void writer(void *arg, wait_result_t result) {
      ok &= native_ufs_log_sync();
      if (ok) hci_committed = hci_next;
      LOG_AT("autoreset");
@@ -32,7 +43,7 @@ index e71225e..30a3548 100644
 +      // reserved slot: the live message buffer (the driver's own failure line is already in it) and a header that names the round.
 +      if (!boot_log_transport_dumped && &native_ufs_log_dump_begin && native_ufs_log_dump_begin()) {
 +        boot_log_transport_dumped = 1;
-+        char stats[400]; stats[0] = 0;
++        char stats[1200]; stats[0] = 0;
 +        if (&native_ufs_stats_text) native_ufs_stats_text(stats, sizeof stats);
 +        if (&boot_progress_panic_text)
 +          snprintf(boot_progress_panic_text, 2048,
