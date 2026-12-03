@@ -1,0 +1,26 @@
+name: runner probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: |
+          date -u
+          echo "linux runner ok"
+
+  macos:
+    runs-on: macos-26
+    timeout-minutes: 5
+    steps:
+      - run: |
+          date -u
+          sw_vers
+          xcodebuild -version || true
+          echo "macos runner ok"
