@@ -1,0 +1,29 @@
+diff --git a/porting.toml b/porting.toml
+index 92c1e22..d3a291c 100644
+--- a/porting.toml
++++ b/porting.toml
+@@ -356,6 +356,12 @@ revision = "5d8fedb97a1834db292fdc8f2b09b95c2c9fdb2e"
+ command = "existing sleep, input, backlight, WN8030, previous-log and target XNU compile checks"
+ result = "The wake backlight waits for two presented frames with a 1500 ms bound, or 600 ms when frame counts are unavailable. The existing readiness host checks and target backlight compilation passed."
+ 
++[[area.evidence]]
++kind = "host"
++reference = "drivers/GopFramebuffer/Test/layer-select.c"
++command = "gcc -std=c11 -O2 -Wall -Wextra -Werror -I drivers/GopFramebuffer drivers/GopFramebuffer/Test/layer-select.c"
++result = "The scanout selector accepts a full-screen root in any active layer, prefers the larger root, refuses a wrong aspect ratio or undersized backing, and retires cursor-only swaps without replacing the scanout. Not yet run on hardware."
++
+ [[area]]
+ id = "input"
+ status = "implemented"
+diff --git a/scripts/build-gop-legacy-display-27.py b/scripts/build-gop-legacy-display-27.py
+index 882ce52..09e4338 100644
+--- a/scripts/build-gop-legacy-display-27.py
++++ b/scripts/build-gop-legacy-display-27.py
+@@ -888,6 +888,7 @@ archive.unlink(missing_ok=True)
+ run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'original-addresses.o', OUT / 'LegacyDisplayProbe.o', OUT / 'LegacyDisplaySupport27.o', gop_late,
+      OUT / 'KeyStoreProbe.o', keyevents_late, *input_objects])
+ sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'drivers/GopFramebuffer/NativeLegacyRequest.h',
++           ROOT / 'drivers/GopFramebuffer/NativeLegacyLayers.h',
+            ROOT / 'drivers/GopFramebuffer/NativeGOPPresenter.cpp', ROOT / 'drivers/GopFramebuffer/NativeGOPWire.h',
+            ROOT / 'drivers/GopFramebuffer/NativeHalfCodes.h', ROOT / 'drivers/GopFramebuffer/NativeLatchSchedule.h',
+            ROOT / 'drivers/GopFramebuffer/NativeScanReturn.h', ROOT / 'drivers/GopFramebuffer/NativeSnapshotPin.h',
