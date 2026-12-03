@@ -10,7 +10,7 @@ index 92c1e22..d3a291c 100644
 +kind = "host"
 +reference = "drivers/GopFramebuffer/Test/layer-select.c"
 +command = "gcc -std=c11 -O2 -Wall -Wextra -Werror -I drivers/GopFramebuffer drivers/GopFramebuffer/Test/layer-select.c"
-+result = "The scanout selector accepts a full-screen root in any active layer, prefers the larger root, refuses a wrong aspect ratio or undersized backing, and retires cursor-only swaps without replacing the scanout. Not yet run on hardware."
++result = "The scanout selector accepts a full-screen root in any active layer, prefers the larger root, refuses a wrong aspect ratio or undersized backing, and retires cursor-only swaps without replacing the scanout. A root backed at one quarter to four times the panel scale is sampled onto the panel, and the finished frame is copied into the other cached roots of the same geometry. Host checks only; not yet run on hardware."
 +
  [[area]]
  id = "input"
