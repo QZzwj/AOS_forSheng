@@ -1,10 +1,11 @@
 name: Reshard userdata
 
-# Re-publishes the split userdata image of an existing build as small, proxy friendly shards.
+# Re-publishes the split userdata image of an existing build as small artifacts.
 # It rebuilds nothing and never talks to a device: it downloads the sheng-userdata-* artifacts of
 # the given run, joins them, checks the recorded checksum, splits the zstd image into shards of a
-# few hundred MiB and uploads them to a release. Small shards matter because the artifact download
-# host is throttled here and the public mirrors reject files above a few hundred megabytes.
+# few hundred MiB and uploads every shard as its own artifact. Small artifacts matter because the
+# artifact download host is throttled here and the public mirrors reject files above a few hundred
+# megabytes.
 
 on:
   workflow_dispatch:
@@ -20,7 +21,7 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
   actions: read
 
 defaults:
@@ -47,14 +48,13 @@ jobs:
       - name: Join the parts and check the recorded hash
         run: |
           set -euo pipefail
-          SRC="$RUNNER_TEMP/src"
-          cd "$SRC"
+          cd "$RUNNER_TEMP/src"
           ls -l
           cat userdata-root.img.zst.part-* > "$RUNNER_TEMP/userdata-root.img.zst"
           cd "$RUNNER_TEMP"
           cat src/USERDATA.sha256
           shasum -a 256 -c src/USERDATA.sha256
-          rm -rf "$SRC"
+          rm -rf "$RUNNER_TEMP/src"
           ls -lh userdata-root.img.zst
           df -h /
 
@@ -68,23 +68,392 @@ jobs:
           cd "$WORK"
           shasum -a 256 ud.part-* > SHA256SUMS
           printf '%s\n' 'cat ud.part-* > userdata-root.img.zst' 'shasum -a 256 -c SHA256SUMS' > README.txt
-          ls -l
+          ls -l | tail -5
           df -h /
 
-      - name: Publish the shards as a release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          TAG="ud-${{ inputs.run_id }}"
-          if gh release view "$TAG" > /dev/null 2>&1; then
-            gh release delete "$TAG" --yes --cleanup
-          fi
-          gh release create "$TAG" --title "userdata shards for run ${{ inputs.run_id }}" \
-            --notes "userdata-root.img.zst of run ${{ inputs.run_id }}, split into shards. Join with: cat ud.part-* > userdata-root.img.zst"
-          gh release upload "$TAG" "$RUNNER_TEMP"/shards/ud.part-* \
-            "$RUNNER_TEMP"/shards/SHA256SUMS "$RUNNER_TEMP"/shards/README.txt --clobber
-          gh release view "$TAG" --json assets --jq '.assets | length'
+      - name: Upload shard 000
+        uses: actions/upload-artifact@v4
+        with:
+          name: ud-000
+          path: |
+            ${{ runner.temp }}/shards/ud.part-000
+            ${{ runner.temp }}/shards/SHA256SUMS
+            ${{ runner.temp }}/shards/README.txt
+          if-no-files-found: ignore
+          retention-days: 3
+          compression-level: 0
+
+      - name: Upload shard 001
+        uses: actions/upload-artifact@v4
+        with:
+          name: ud-001
+          path: |
+            ${{ runner.temp }}/shards/ud.part-001
+            ${{ runner.temp }}/shards/SHA256SUMS
+            ${{ runner.temp }}/shards/README.txt
+          if-no-files-found: ignore
+          retention-days: 3
+          compression-level: 0
+
+      - name: Upload shard 002
+        uses: actions/upload-artifact@v4
+        with:
+          name: ud-002
+          path: |
+            ${{ runner.temp }}/shards/ud.part-002
+            ${{ runner.temp }}/shards/SHA256SUMS
+            ${{ runner.temp }}/shards/README.txt
+          if-no-files-found: ignore
+          retention-days: 3
+          compression-level: 0
+
+      - name: Upload shard 003
+        uses: actions/upload-artifact@v4
+        with:
+          name: ud-003
+          path: |
+            ${{ runner.temp }}/shards/ud.part-003
+            ${{ runner.temp }}/shards/SHA256SUMS
+            ${{ runner.temp }}/shards/README.txt
+          if-no-files-found: ignore
+          retention-days: 3
+          compression-level: 0
+
+      - name: Upload shard 004
+        uses: actions/upload-artifact@v4
+        with:
+          name: ud-004
+          path: |
+            ${{ runner.temp }}/shards/ud.part-004
+            ${{ runner.temp }}/shards/SHA256SUMS
+            ${{ runner.temp }}/shards/README.txt
+          if-no-files-found: ignore
+          retention-days: 3
+          compression-level: 0
+
+      - name: Upload shard 005
+        uses: actions/upload-artifact@v4
+        with:
+          name: ud-005
+          path: |
+            ${{ runner.temp }}/shards/ud.part-005
+            ${{ runner.temp }}/shards/SHA256SUMS
+            ${{ runner.temp }}/shards/README.txt
+          if-no-files-found: ignore
+          retention-days: 3
+          compression-level: 0
+
+      - name: Upload shard 006
+        uses: actions/upload-artifact@v4
+        with:
+          name: ud-006
+          path: |
+            ${{ runner.temp }}/shards/ud.part-006
+            ${{ runner.temp }}/shards/SHA256SUMS
+            ${{ runner.temp }}/shards/README.txt
+          if-no-files-found: ignore
+          retention-days: 3
+          compression-level: 0
+
+      - name: Upload shard 007
+        uses: actions/upload-artifact@v4
+        with:
+          name: ud-007
+          path: |
+            ${{ runner.temp }}/shards/ud.part-007
+            ${{ runner.temp }}/shards/SHA256SUMS
+            ${{ runner.temp }}/shards/README.txt
+          if-no-files-found: ignore
+          retention-days: 3
+          compression-level: 0
+
+      - name: Upload shard 008
+        uses: actions/upload-artifact@v4
+        with:
+          name: ud-008
+          path: |
+            ${{ runner.temp }}/shards/ud.part-008
+            ${{ runner.temp }}/shards/SHA256SUMS
+            ${{ runner.temp }}/shards/README.txt
+          if-no-files-found: ignore
+          retention-days: 3
+          compression-level: 0
+
+      - name: Upload shard 009
+        uses: actions/upload-artifact@v4
+        with:
+          name: ud-009
+          path: |
+            ${{ runner.temp }}/shards/ud.part-009
+            ${{ runner.temp }}/shards/SHA256SUMS
+            ${{ runner.temp }}/shards/README.txt
+          if-no-files-found: ignore
+          retention-days: 3
+          compression-level: 0
+
+      - name: Upload shard 010
+        uses: actions/upload-artifact@v4
+        with:
+          name: ud-010
+          path: |
+            ${{ runner.temp }}/shards/ud.part-010
+            ${{ runner.temp }}/shards/SHA256SUMS
+            ${{ runner.temp }}/shards/README.txt
+          if-no-files-found: ignore
+          retention-days: 3
+          compression-level: 0
+
+      - name: Upload shard 011
+        uses: actions/upload-artifact@v4
+        with:
+          name: ud-011
+          path: |
+            ${{ runner.temp }}/shards/ud.part-011
+            ${{ runner.temp }}/shards/SHA256SUMS
+            ${{ runner.temp }}/shards/README.txt
+          if-no-files-found: ignore
+          retention-days: 3
+          compression-level: 0
+
+      - name: Upload shard 012
+        uses: actions/upload-artifact@v4
+        with:
+          name: ud-012
+          path: |
+            ${{ runner.temp }}/shards/ud.part-012
+            ${{ runner.temp }}/shards/SHA256SUMS
+            ${{ runner.temp }}/shards/README.txt
+          if-no-files-found: ignore
+          retention-days: 3
+          compression-level: 0
+
+      - name: Upload shard 013
+        uses: actions/upload-artifact@v4
+        with:
+          name: ud-013
+          path: |
+            ${{ runner.temp }}/shards/ud.part-013
+            ${{ runner.temp }}/shards/SHA256SUMS
+            ${{ runner.temp }}/shards/README.txt
+          if-no-files-found: ignore
+          retention-days: 3
+          compression-level: 0
+
+      - name: Upload shard 014
+        uses: actions/upload-artifact@v4
+        with:
+          name: ud-014
+          path: |
+            ${{ runner.temp }}/shards/ud.part-014
+            ${{ runner.temp }}/shards/SHA256SUMS
+            ${{ runner.temp }}/shards/README.txt
+          if-no-files-found: ignore
+          retention-days: 3
+          compression-level: 0
+
+      - name: Upload shard 015
+        uses: actions/upload-artifact@v4
+        with:
+          name: ud-015
+          path: |
+            ${{ runner.temp }}/shards/ud.part-015
+            ${{ runner.temp }}/shards/SHA256SUMS
+            ${{ runner.temp }}/shards/README.txt
+          if-no-files-found: ignore
+          retention-days: 3
+          compression-level: 0
+
+      - name: Upload shard 016
+        uses: actions/upload-artifact@v4
+        with:
+          name: ud-016
+          path: |
+            ${{ runner.temp }}/shards/ud.part-016
+            ${{ runner.temp }}/shards/SHA256SUMS
+            ${{ runner.temp }}/shards/README.txt
+          if-no-files-found: ignore
+          retention-days: 3
+          compression-level: 0
+
+      - name: Upload shard 017
+        uses: actions/upload-artifact@v4
+        with:
+          name: ud-017
+          path: |
+            ${{ runner.temp }}/shards/ud.part-017
+            ${{ runner.temp }}/shards/SHA256SUMS
+            ${{ runner.temp }}/shards/README.txt
+          if-no-files-found: ignore
+          retention-days: 3
+          compression-level: 0
+
+      - name: Upload shard 018
+        uses: actions/upload-artifact@v4
+        with:
+          name: ud-018
+          path: |
+            ${{ runner.temp }}/shards/ud.part-018
+            ${{ runner.temp }}/shards/SHA256SUMS
+            ${{ runner.temp }}/shards/README.txt
+          if-no-files-found: ignore
+          retention-days: 3
+          compression-level: 0
+
+      - name: Upload shard 019
+        uses: actions/upload-artifact@v4
+        with:
+          name: ud-019
+          path: |
+            ${{ runner.temp }}/shards/ud.part-019
+            ${{ runner.temp }}/shards/SHA256SUMS
+            ${{ runner.temp }}/shards/README.txt
+          if-no-files-found: ignore
+          retention-days: 3
+          compression-level: 0
+
+      - name: Upload shard 020
+        uses: actions/upload-artifact@v4
+        with:
+          name: ud-020
+          path: |
+            ${{ runner.temp }}/shards/ud.part-020
+            ${{ runner.temp }}/shards/SHA256SUMS
+            ${{ runner.temp }}/shards/README.txt
+          if-no-files-found: ignore
+          retention-days: 3
+          compression-level: 0
+
+      - name: Upload shard 021
+        uses: actions/upload-artifact@v4
+        with:
+          name: ud-021
+          path: |
+            ${{ runner.temp }}/shards/ud.part-021
+            ${{ runner.temp }}/shards/SHA256SUMS
+            ${{ runner.temp }}/shards/README.txt
+          if-no-files-found: ignore
+          retention-days: 3
+          compression-level: 0
+
+      - name: Upload shard 022
+        uses: actions/upload-artifact@v4
+        with:
+          name: ud-022
+          path: |
+            ${{ runner.temp }}/shards/ud.part-022
+            ${{ runner.temp }}/shards/SHA256SUMS
+            ${{ runner.temp }}/shards/README.txt
+          if-no-files-found: ignore
+          retention-days: 3
+          compression-level: 0
+
+      - name: Upload shard 023
+        uses: actions/upload-artifact@v4
+        with:
+          name: ud-023
+          path: |
+            ${{ runner.temp }}/shards/ud.part-023
+            ${{ runner.temp }}/shards/SHA256SUMS
+            ${{ runner.temp }}/shards/README.txt
+          if-no-files-found: ignore
+          retention-days: 3
+          compression-level: 0
+
+      - name: Upload shard 024
+        uses: actions/upload-artifact@v4
+        with:
+          name: ud-024
+          path: |
+            ${{ runner.temp }}/shards/ud.part-024
+            ${{ runner.temp }}/shards/SHA256SUMS
+            ${{ runner.temp }}/shards/README.txt
+          if-no-files-found: ignore
+          retention-days: 3
+          compression-level: 0
+
+      - name: Upload shard 025
+        uses: actions/upload-artifact@v4
+        with:
+          name: ud-025
+          path: |
+            ${{ runner.temp }}/shards/ud.part-025
+            ${{ runner.temp }}/shards/SHA256SUMS
+            ${{ runner.temp }}/shards/README.txt
+          if-no-files-found: ignore
+          retention-days: 3
+          compression-level: 0
+
+      - name: Upload shard 026
+        uses: actions/upload-artifact@v4
+        with:
+          name: ud-026
+          path: |
+            ${{ runner.temp }}/shards/ud.part-026
+            ${{ runner.temp }}/shards/SHA256SUMS
+            ${{ runner.temp }}/shards/README.txt
+          if-no-files-found: ignore
+          retention-days: 3
+          compression-level: 0
+
+      - name: Upload shard 027
+        uses: actions/upload-artifact@v4
+        with:
+          name: ud-027
+          path: |
+            ${{ runner.temp }}/shards/ud.part-027
+            ${{ runner.temp }}/shards/SHA256SUMS
+            ${{ runner.temp }}/shards/README.txt
+          if-no-files-found: ignore
+          retention-days: 3
+          compression-level: 0
+
+      - name: Upload shard 028
+        uses: actions/upload-artifact@v4
+        with:
+          name: ud-028
+          path: |
+            ${{ runner.temp }}/shards/ud.part-028
+            ${{ runner.temp }}/shards/SHA256SUMS
+            ${{ runner.temp }}/shards/README.txt
+          if-no-files-found: ignore
+          retention-days: 3
+          compression-level: 0
+
+      - name: Upload shard 029
+        uses: actions/upload-artifact@v4
+        with:
+          name: ud-029
+          path: |
+            ${{ runner.temp }}/shards/ud.part-029
+            ${{ runner.temp }}/shards/SHA256SUMS
+            ${{ runner.temp }}/shards/README.txt
+          if-no-files-found: ignore
+          retention-days: 3
+          compression-level: 0
+
+      - name: Upload shard 030
+        uses: actions/upload-artifact@v4
+        with:
+          name: ud-030
+          path: |
+            ${{ runner.temp }}/shards/ud.part-030
+            ${{ runner.temp }}/shards/SHA256SUMS
+            ${{ runner.temp }}/shards/README.txt
+          if-no-files-found: ignore
+          retention-days: 3
+          compression-level: 0
+
+      - name: Upload shard 031
+        uses: actions/upload-artifact@v4
+        with:
+          name: ud-031
+          path: |
+            ${{ runner.temp }}/shards/ud.part-031
+            ${{ runner.temp }}/shards/SHA256SUMS
+            ${{ runner.temp }}/shards/README.txt
+          if-no-files-found: ignore
+          retention-days: 3
+          compression-level: 0
 
       - name: Summary
         if: always()
