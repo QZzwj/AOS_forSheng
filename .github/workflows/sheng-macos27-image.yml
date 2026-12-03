@@ -183,6 +183,24 @@ jobs:
           path: uefi-sheng
           submodules: false
 
+      - name: Check out the builder
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.sha }}
+          path: builder
+          persist-credentials: false
+
+      - name: Apply the layered scanout patch
+        run: |
+          set -euo pipefail
+          git -C UniXNU/drivers/GopFramebuffer apply --check "$GITHUB_WORKSPACE/builder/.github/patches/gop-scanout-layer.patch"
+          git -C UniXNU/drivers/GopFramebuffer apply "$GITHUB_WORKSPACE/builder/.github/patches/gop-scanout-layer.patch"
+          git -C UniXNU-sheng apply --check "$GITHUB_WORKSPACE/builder/.github/patches/gop-scanout-layer-device.patch"
+          git -C UniXNU-sheng apply "$GITHUB_WORKSPACE/builder/.github/patches/gop-scanout-layer-device.patch"
+          git -C UniXNU/drivers/GopFramebuffer diff --stat
+          git -C UniXNU-sheng diff --stat
+
       # SEC stamps the PMIC SDAM reboot-reason cell with "bootloader" (2) on every entry, so any
       # later reset - a plain macOS restart included - comes back up in fastboot instead of UEFI.
       # Keep the watchdog and the read-back check, but leave the cell at the normal-boot reason.
