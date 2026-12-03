@@ -244,6 +244,20 @@ jobs:
           grep -n 'dbw=%llu/%lluus/%llu dbt=%llu/%llu' UniXNU-sheng/drivers/ShengUfs/NativeUfs.cpp
           git -C UniXNU-sheng/drivers/ShengUfs diff --stat
 
+      # A transport failure has to leave a record on the medium, because the next boot can only read what the
+      # medium holds: the 98 s command that poisoned the host was refused by every later write, so the log
+      # stopped at 96 s and the counters that name the illness never landed. The writer now spends one
+      # last-ditch flush through the reserved slot after the first failure, and boot_log_panic_flush puts the
+      # live message buffer and the driver's own failure line (dbw/dbt included) into the reserved slot.
+      # This half lands in the UniXNU-sheng repository root, so it is a separate patch from the ShengUfs one.
+      - name: Record a transport failure in the boot log
+        run: |
+          set -euo pipefail
+          git -C UniXNU-sheng apply --check "$GITHUB_WORKSPACE/builder/.github/patches/bootlog-panic-dump.patch"
+          git -C UniXNU-sheng apply "$GITHUB_WORKSPACE/builder/.github/patches/bootlog-panic-dump.patch"
+          grep -n 'native_ufs_log_dump_begin' UniXNU-sheng/package/BootLog.c
+          git -C UniXNU-sheng diff --stat
+
       # SEC stamps the PMIC SDAM reboot-reason cell with "bootloader" (2) on every entry, so any
       # later reset - a plain macOS restart included - comes back up in fastboot instead of UEFI.
       # Keep the watchdog and the read-back check, but leave the cell at the normal-boot reason.
