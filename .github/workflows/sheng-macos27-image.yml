@@ -230,14 +230,18 @@ jobs:
       # and poison the whole transport. From 110 s on APFS only saw "disk2s1: device is not ready"
       # and cluster_push() failed with 16. Wait for the retirement, bounded at 200 ms, and only
       # quarantine the host once that wait has proven the bit really is stuck. The same patch
-      # exports dbw=<retirements>/<longest us>/<poisoned> from native_ufs_stats_text(), so the next
-      # boot can be judged from a number instead of the screen.
+      # exports dbw=<retirements>/<longest us>/<poisoned> and dbt=<timeouts with the doorbell still
+      # set>/<timeouts with it retired> from native_ufs_stats_text(). dbw separates "the bit lingered
+      # and the retire absorbed it" from "the bit was stuck"; dbt separates "the device never
+      # answered" from "the answer never reached the UTRD". The last log write is at 96 s and
+      # hostSyncCache times out after 10 s, so the 110 s APFS avalanche fits a command that never
+      # completed, not a 200 ms linger - the counters say which.
       - name: Retire the UFS doorbell before reusing a slot
         run: |
           set -euo pipefail
           git -C UniXNU-sheng/drivers/ShengUfs apply --check "$GITHUB_WORKSPACE/builder/.github/patches/ufs-doorbell-retire.patch"
           git -C UniXNU-sheng/drivers/ShengUfs apply "$GITHUB_WORKSPACE/builder/.github/patches/ufs-doorbell-retire.patch"
-          grep -n 'dbw=%llu/%lluus/%llu' UniXNU-sheng/drivers/ShengUfs/NativeUfs.cpp
+          grep -n 'dbw=%llu/%lluus/%llu dbt=%llu/%llu' UniXNU-sheng/drivers/ShengUfs/NativeUfs.cpp
           git -C UniXNU-sheng/drivers/ShengUfs diff --stat
 
       # SEC stamps the PMIC SDAM reboot-reason cell with "bootloader" (2) on every entry, so any
