@@ -62,7 +62,7 @@ env:
   BUILD_USERDATA: ${{ inputs.build_userdata }}
   UNIXNU_IPSW_JOBS: "16"
   UNIXNU_UNIQUE_CHIP_ID: ${{ inputs.unique_chip_id }}
-  UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+  UNIXNU_LAB_PASSWORD: "123456"
 
 defaults:
   run:
@@ -136,7 +136,7 @@ jobs:
           path: UniXNU-sheng
           submodules: recursive
 
-      - name: Keep the bootloader reboot reason clear on a normal boot
+      - name: Patch the reboot-reason mark and the lab account
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -160,6 +160,18 @@ jobs:
               raise SystemExit(str(path) + ': expected one mark call, found ' + str(text.count(before)))
           path.write_text(text.replace(before, after))
           print(str(path) + ': reboot-reason cell is marked only for autoreset runs')
+
+          # prepare-macos-install.py feeds the seed account to make-macos-data-seed.py; the
+          # name is the only place the installer keeps it, the password still comes from
+          # UNIXNU_LAB_PASSWORD.
+          install = Path('UniXNU-sheng/scripts/prepare-macos-install.py')
+          text = install.read_text()
+          before = "'name': 'unixnu'"
+          after = "'name': 'jn'"
+          if text.count(before) != 1:
+              raise SystemExit(str(install) + ': expected one account name, found ' + str(text.count(before)))
+          install.write_text(text.replace(before, after))
+          print(str(install) + ': seed account renamed to jn')
           PY
           git -C UniXNU-sheng diff --stat
 
@@ -282,10 +294,13 @@ jobs:
             # a fresh seed; the kernel is rebuilt against the new Data volume UUID.
             rm -f "$WORK/runtime/data.dbr"
           fi
-          printf 'user: unixnu\npassword: %s\n' "$PASSWORD" > "$RUNNER_TEMP/LOGIN.txt"
+          # The seed account is renamed in this build, and a restored seed still carries the
+          # old account, so every run starts from a fresh seed.
+          rm -f "$WORK/runtime/data.dbr"
+          printf 'user: jn\npassword: %s\n' "$PASSWORD" > "$RUNNER_TEMP/LOGIN.txt"
           chmod 600 "$RUNNER_TEMP/LOGIN.txt"
           printf 'UNIXNU_LAB_PASSWORD=%s\n' "$PASSWORD" >> "$GITHUB_ENV"
-          echo "The image boots to the desktop as 'unixnu'; the password is in LOGIN.txt."
+          echo "The image boots to the desktop as 'jn'; the password is in LOGIN.txt."
 
       - name: Prepare the installation
         run: |
@@ -601,7 +616,7 @@ jobs:
             echo "\`build-info.json\`; nothing was written to \`porting.toml\`."
             echo
             echo "- \`sheng-macos27-images\`: \`boot.img\`, \`payload.img\`, \`kernel.macho\`, \`data.dbr\`,"
-            echo "  \`package.manifest.json\`, \`LOGIN.txt\` (user \`unixnu\` and its password),"
+            echo "  \`package.manifest.json\`, \`LOGIN.txt\` (user \`jn\` and its password),"
             echo "  \`build-info.json\`, \`SHA256SUMS\`."
             echo "- \`sheng-userdata-1..3\`: the zstd-compressed \`userdata-root.img\`; see"
             echo "  \`JOIN-THIS.txt\` in part 1 for the join and decompress commands."
