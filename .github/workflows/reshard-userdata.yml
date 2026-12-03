@@ -1,0 +1,93 @@
+name: Reshard userdata
+
+# Re-publishes the split userdata image of an existing build as small, proxy friendly shards.
+# It rebuilds nothing and never talks to a device: it downloads the sheng-userdata-* artifacts of
+# the given run, joins them, checks the recorded checksum, splits the zstd image into shards of a
+# few hundred MiB and uploads them to a release. Small shards matter because the artifact download
+# host is throttled here and the public mirrors reject files above a few hundred megabytes.
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Run id that already holds the sheng-userdata-* artifacts
+        required: true
+        type: string
+      chunk_mib:
+        description: Shard size in MiB
+        required: false
+        default: "380"
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  reshard:
+    runs-on: macos-26
+    timeout-minutes: 180
+    steps:
+      - name: Report free space
+        run: df -h /
+
+      - name: Download the split userdata artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: sheng-userdata-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/src
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Join the parts and check the recorded hash
+        run: |
+          set -euo pipefail
+          SRC="$RUNNER_TEMP/src"
+          cd "$SRC"
+          ls -l
+          cat userdata-root.img.zst.part-* > "$RUNNER_TEMP/userdata-root.img.zst"
+          cd "$RUNNER_TEMP"
+          cat src/USERDATA.sha256
+          shasum -a 256 -c src/USERDATA.sha256
+          rm -rf "$SRC"
+          ls -lh userdata-root.img.zst
+          df -h /
+
+      - name: Split into shards
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/shards"
+          mkdir -p "$WORK"
+          split -b "${{ inputs.chunk_mib }}m" -d -a 3 "$RUNNER_TEMP/userdata-root.img.zst" "$WORK/ud.part-"
+          rm -f "$RUNNER_TEMP/userdata-root.img.zst"
+          cd "$WORK"
+          shasum -a 256 ud.part-* > SHA256SUMS
+          printf '%s\n' 'cat ud.part-* > userdata-root.img.zst' 'shasum -a 256 -c SHA256SUMS' > README.txt
+          ls -l
+          df -h /
+
+      - name: Publish the shards as a release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="ud-${{ inputs.run_id }}"
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release delete "$TAG" --yes --cleanup
+          fi
+          gh release create "$TAG" --title "userdata shards for run ${{ inputs.run_id }}" \
+            --notes "userdata-root.img.zst of run ${{ inputs.run_id }}, split into shards. Join with: cat ud.part-* > userdata-root.img.zst"
+          gh release upload "$TAG" "$RUNNER_TEMP"/shards/ud.part-* \
+            "$RUNNER_TEMP"/shards/SHA256SUMS "$RUNNER_TEMP"/shards/README.txt --clobber
+          gh release view "$TAG" --json assets --jq '.assets | length'
+
+      - name: Summary
+        if: always()
+        run: |
+          echo "shards: $(ls -1 "$RUNNER_TEMP"/shards/ud.part-* 2>/dev/null | wc -l)" >> "$GITHUB_STEP_SUMMARY"
+          du -sh "$RUNNER_TEMP"/shards 2>/dev/null >> "$GITHUB_STEP_SUMMARY" || true
