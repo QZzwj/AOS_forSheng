@@ -45,9 +45,9 @@ on:
         type: boolean
         default: true
       require_tiano:
-        description: Fail unless the boot ramdisk is Tiano-decoded (release path only; needs a prebuilt TianoCompress)
+        description: Fail unless the final boot ramdisk is Tiano-decoded (release path; the build always compiles BaseTools, so a missing decoder means the gate was skipped)
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: read
@@ -584,8 +584,10 @@ jobs:
       # builds that entry by copying $WORK/kernel/kernel.macho and patching it in place. Two
       # things can slip silently: a stale FAT entry (ships the previous kernel) and a patch
       # that never ran (ships the plain kernel). Check the volume itself, not the build tree.
-      # boot.img wraps the same volume as uefi-chunks, which needs TianoCompress to unpack, and
-      # this workflow does not build BaseTools - so the volume check is the one that always runs.
+      # boot.img wraps that volume as uefi-chunks. The payload volume is only the intermediate,
+      # so the step also decodes the final boot.img and hashes the FAT entry there; BaseTools C
+      # utilities are built by the package step ("== building BaseTools C utilities"), which is
+      # where TianoCompress comes from.
       - name: Check the payload volume carries this run's patched kernel
         run: |
           set -euo pipefail
@@ -635,6 +637,30 @@ jobs:
               raise SystemExit(1)
           print('payload kernel verified: patched, probed, panic screen kept')
           PY
+
+          # The volume above is the intermediate one. Decode the final boot.img ramdisk and hash
+          # the FAT entry out of it, so a packaging step that ships the wrong volume cannot pass.
+          find_tiano() {
+            find UniXNU/out -type f -name TianoCompress -perm -111 \
+              ! -path '*/BinWrappers/*' 2>/dev/null | head -1 || true
+          }
+          TIANO="$(find_tiano)"
+          if [ -z "$TIANO" ] || [ "$(head -c 2 "$TIANO")" = '#!' ]; then
+            echo "::error::no compiled TianoCompress; the final boot.img gate cannot run"
+            find UniXNU/out -name 'TianoCompress*' 2>/dev/null | head -5 || true
+            exit 1
+          fi
+          echo "TianoCompress: $TIANO"
+          BOOT="$WORK/boot/boot.img"
+          [ -f "$BOOT" ] || { echo "::error::$BOOT is missing"; exit 1; }
+          boot_out=$(PATH="$(dirname "$TIANO"):$PATH" \
+            python3 "$S" "$BOOT" EFI/UniXNU/Payloads/kernel.macho "$STAGED")
+          echo "$boot_out"
+          if [ "$(printf '%s\n' "$boot_out" | tail -n 1)" != "MATCH" ]; then
+            echo "::error::final boot.img does not carry $STAGED"
+            exit 1
+          fi
+          echo "final boot.img carries the patched kernel"
 
       - name: Drop any remaining AEA archive
         run: |
@@ -823,7 +849,7 @@ jobs:
 
           TIANO_ARGS=()
           TIANO_VERIFIED=false
-          TIANO_REASON="tiano toolchain not provisioned: no compiled TianoCompress under UniXNU/out (BaseTools C tools are not built in this workflow)"
+          TIANO_REASON="tiano toolchain not provisioned: no compiled TianoCompress under UniXNU/out (the package step builds BaseTools C utilities, so this means the build tree was incomplete)"
           if [ -n "$TIANO" ]; then
             ls -l "$TIANO"
             echo "TianoCompress: $TIANO"
