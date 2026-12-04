@@ -302,9 +302,16 @@ jobs:
       - name: Record the checked out revisions
         run: |
           set -euo pipefail
-          for repo in UniXNU UniXNU-sheng uefi-sheng; do
+          # core_ref/device_ref/uefi_ref may be branches, so record the commit
+          # that was actually checked out.  Two builds with the same refs can
+          # still differ; build-info.json must show why.
+          for repo in UniXNU UniXNU-sheng uefi-sheng builder; do
             printf '%-14s %s\n' "$repo" "$(git -C "$repo" rev-parse HEAD)"
           done
+          echo "CORE_HEAD=$(git -C UniXNU rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "DEVICE_HEAD=$(git -C UniXNU-sheng rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "UEFI_HEAD=$(git -C uefi-sheng rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "BUILDER_HEAD=$(git -C builder rev-parse HEAD)" >> "$GITHUB_ENV"
 
       - uses: actions/setup-python@v5
         with:
@@ -572,6 +579,10 @@ jobs:
               'core_ref': os.environ.get('CORE_REF'),
               'device_ref': os.environ.get('DEVICE_REF'),
               'uefi_ref': os.environ.get('UEFI_REF'),
+              'core_head': os.environ.get('CORE_HEAD'),
+              'device_head': os.environ.get('DEVICE_HEAD'),
+              'uefi_head': os.environ.get('UEFI_HEAD'),
+              'builder_head': os.environ.get('BUILDER_HEAD'),
               'os_profile': manifest.get('os_profile'),
               'configuration': manifest.get('configuration'),
               'device': manifest.get('device'),
