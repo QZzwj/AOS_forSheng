@@ -592,35 +592,53 @@ jobs:
         run: |
           set -euo pipefail
           S=builder/.github/scripts/boot_kernel_sha.py
-          # payload.py deletes payload/stage as soon as it writes the volume, and package.sh
-          # writes the manifest before that, so neither the staged copy nor its probe record
-          # survives to this step. kernel/kernel.macho is the file the payload was copied
-          # from and it ships as an artifact, so it is the reference that is still here.
-          # Measured on run 46826603723, the only run whose images booted to the desktop:
-          # payload.img carried c91a6868... and images/kernel.macho was c91a6868..., equal.
-          BUILT="$WORK/kernel/kernel.macho"
-          [ -f "$BUILT" ] || { echo "::error::$BUILT is missing: the build never produced a kernel"; exit 1; }
-          out=$(python3 "$S" "$WORK/payload/payload.img" EFI/UniXNU/Payloads/kernel.macho "$BUILT")
+          # payload.py writes payload.json after it has built the volume and before it deletes
+          # payload/stage, so payload_kernel_sha256 is the digest of the exact patched kernel
+          # that went into the FAT volume. kernel/kernel.macho is the copy taken before the
+          # patch: on a run that asks for the entry probe the two differ on purpose, so the
+          # build kernel must never be the reference here.
+          REPORT="$WORK/payload/payload.json"
+          [ -f "$REPORT" ] || { echo "::error::$REPORT is missing: the payload step never recorded what it wrote"; exit 1; }
+          EXPECTED=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("payload_kernel_sha256") or "")' "$REPORT")
+          [ ${#EXPECTED} -eq 64 ] || { echo "::error::$REPORT has no usable payload_kernel_sha256: '$EXPECTED'"; exit 1; }
+          echo "payload kernel: $EXPECTED"
+          out=$(python3 "$S" "$WORK/payload/payload.img" EFI/UniXNU/Payloads/kernel.macho "$EXPECTED")
           echo "$out"
           if [ "$(printf '%s\n' "$out" | tail -n 1)" != "MATCH" ]; then
-            echo "::error::payload.img does not carry $BUILT: the FAT entry is stale"
+            echo "::error::payload.img does not carry $EXPECTED: the FAT entry is stale"
             exit 1
           fi
-          # The probe record is written into payload/stage and deleted with it, so this step
-          # cannot assert probe_injected from a file. What it can assert is that the run asked
-          # for the probe and that the patcher ran: board.toml is gated on both flags at the
-          # patch step, and patch-xnu-entry-probe.py exits non-zero when it injects nothing.
-          if grep -q '"entry_probe" = true' UniXNU-sheng/board.toml; then
-            echo 'entry probe: requested by board.toml, patched into the kernel before packaging'
-          else
-            echo '::warning::board.toml does not request the entry probe; the images carry a plain kernel'
-          fi
-          if grep -q '"panic_screen" = true' UniXNU-sheng/board.toml; then
-            echo 'panic screen: requested by board.toml'
-          else
-            echo '::warning::board.toml does not request the panic screen'
-          fi
-          echo "payload kernel verified: volume carries this run's kernel"
+          # The probe record lives in payload.json, which survives the stage directory. Assert
+          # it here rather than reading board.toml: a skipped assertion must print its reason.
+          python3 - "$REPORT" <<'PY'
+          import json, sys
+
+          record = json.load(open(sys.argv[1]))
+          requested = record.get('probe_requested')
+          candidates = record.get('probe_candidates')
+          count = candidates.get('count') if isinstance(candidates, dict) else candidates
+          print('probe_requested=%r probe_injected=%r candidates=%r entry_probe=%r panic_screen=%r' % (
+              requested, record.get('probe_injected'), candidates,
+              record.get('entry_probe'), record.get('panic_screen')))
+          if not isinstance(requested, bool):
+              print('::error::payload.json has no probe_requested: the payload step predates the probe record')
+              raise SystemExit(1)
+          if not requested:
+              print('probe assertions: SKIP(reason=not_requested)')
+              raise SystemExit(0)
+          problems = []
+          if record.get('probe_injected') is not True:
+              problems.append('probe_injected is not true')
+          if count != 1:
+              problems.append('the probe found %r candidates, expected 1' % (count,))
+          if record.get('kernel_sha256') == record.get('payload_kernel_sha256'):
+              problems.append('the staged kernel equals the unpatched build kernel: the entry probe never ran')
+          if problems:
+              print('::error::' + '; '.join(problems))
+              raise SystemExit(1)
+          print('probe assertions: RUN(probe_injected=true, candidates=1)')
+          PY
+          echo "payload kernel verified: volume carries the kernel payload.json staged"
 
           # The volume above is the intermediate one. Decode the final boot.img ramdisk and hash
           # the FAT entry out of it, so a packaging step that ships the wrong volume cannot pass.
@@ -638,10 +656,10 @@ jobs:
           BOOT="$WORK/boot/boot.img"
           [ -f "$BOOT" ] || { echo "::error::$BOOT is missing"; exit 1; }
           boot_out=$(PATH="$(dirname "$TIANO"):$PATH" \
-            python3 "$S" "$BOOT" EFI/UniXNU/Payloads/kernel.macho "$BUILT")
+            python3 "$S" "$BOOT" EFI/UniXNU/Payloads/kernel.macho "$EXPECTED")
           echo "$boot_out"
           if [ "$(printf '%s\n' "$boot_out" | tail -n 1)" != "MATCH" ]; then
-            echo "::error::final boot.img does not carry $BUILT"
+            echo "::error::final boot.img does not carry $EXPECTED"
             exit 1
           fi
           echo 'final boot.img carries the same kernel as the payload volume'

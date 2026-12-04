@@ -5,6 +5,7 @@ Used as a CI gate: the image that ships must carry the kernel this run patched.
 """
 import hashlib
 import os
+import re
 import struct
 import sys
 import tempfile
@@ -128,15 +129,27 @@ def fat_bytes(path):
         return fat_path.read_bytes()
 
 
+def expected_digest(value):
+    """Accept either a file to hash or a 64-character sha256 digest."""
+    path = Path(value)
+    if path.is_file():
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        print(f"{value}: sha256 {digest}")
+        return digest
+    if re.fullmatch(r"[0-9a-fA-F]{64}", value):
+        print(f"expected sha256 {value.lower()}")
+        return value.lower()
+    raise SystemExit(f"expected is neither a file nor a sha256 digest: {value}")
+
+
 def main(boot, want, expected=None):
     payload = fat_file(fat_bytes(boot), want)
     digest = hashlib.sha256(payload).hexdigest()
     print(f"{boot}: {want} {len(payload)} B sha256 {digest}")
     if expected:
-        want_digest = hashlib.sha256(Path(expected).read_bytes()).hexdigest()
-        print(f"{expected}: sha256 {want_digest}")
+        want_digest = expected_digest(expected)
         if digest != want_digest:
-            raise SystemExit("MISMATCH: the boot image does not carry this build's kernel")
+            raise SystemExit(f"MISMATCH: {boot} does not carry the expected kernel")
         print("MATCH")
     return 0
 
