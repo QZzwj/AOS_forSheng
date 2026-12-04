@@ -616,23 +616,30 @@ jobs:
           patched = record.get('payload_kernel_sha256')
           candidates = record.get('probe_candidates')
           count = candidates.get('count') if isinstance(candidates, dict) else candidates
+          # A stock control package asks for no probe and no panic screen. Asserting the probe
+          # unconditionally would block that package, and the next person would loosen the gate
+          # instead of the package. Assert only what this run asked the board for.
+          wants_probe = record.get('entry_probe_requested') is True or record.get('panic_screen_requested') is True
+          wants_screen = record.get('panic_screen_requested') is True
           print(f'build kernel  {plain}')
           print(f'staged kernel {patched}')
           print(f'volume kernel {volume}')
           print('probe_injected=%s panic_screen=%s candidates=%s' % (
               record.get('probe_injected'), record.get('panic_screen_effective'), count))
+          print(f'requested: entry_probe={record.get("entry_probe_requested")} '
+                f'panic_screen={record.get("panic_screen_requested")}')
           problems = []
           if patched is None:
               problems.append('the manifest has no payload_kernel_sha256: the staging step never recorded a kernel')
           elif patched != volume:
               problems.append('payload.img does not carry the kernel this run staged: the FAT entry is stale')
-          if patched is not None and plain == patched:
+          if wants_probe and patched is not None and plain == patched:
               problems.append('the staged kernel equals the unpatched build kernel: the entry probe never ran')
-          if record.get('probe_injected') is not True:
+          if wants_probe and record.get('probe_injected') is not True:
               problems.append('probe_injected is not true')
-          if record.get('panic_screen_effective') is not True:
+          if wants_screen and record.get('panic_screen_effective') is not True:
               problems.append('panic_screen_effective is not true')
-          if count != 1:
+          if wants_probe and count != 1:
               problems.append('the probe found %s candidates, expected 1' % (count,))
           if problems:
               print('::error::' + '; '.join(problems))
@@ -640,7 +647,8 @@ jobs:
           if record.get('kernel_sha256') != plain:
               print('::warning::the manifest was written for a different build kernel: '
                     f"{record.get('kernel_sha256')} is not {plain}")
-          print('payload kernel verified: patched, probed, panic screen kept')
+          print('payload kernel verified: volume matches the staged kernel'
+                + ('; patched, probed, panic screen kept' if wants_probe else '; no probe requested'))
           PY
 
           # The volume above is the intermediate one. Decode the final boot.img ramdisk and hash
