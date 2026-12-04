@@ -410,6 +410,7 @@ jobs:
             UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/xnu-work
             UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/fakeroot
             UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/xnu
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/verified-root-host/keys
 
       - name: Prepare lab credentials
         run: |
@@ -659,6 +660,25 @@ jobs:
           ( cd "$STAGE" && shasum -a 256 -- * > SHA256SUMS )
           ls -lh "$STAGE"
           echo "STAGE=$STAGE" >> "$GITHUB_ENV"
+
+      - name: Verify the boot image against the userdata root
+        if: inputs.build_userdata
+        run: |
+          set -euo pipefail
+          TIANO="$(find UniXNU/out -type f -name TianoCompress -perm -111 2>/dev/null | head -1 || true)"
+          if [ -z "$TIANO" ]; then
+            echo "::error::no TianoCompress under UniXNU/out; the boot ramdisk cannot be decoded"
+            exit 1
+          fi
+          echo "TianoCompress: $TIANO"
+          python3 tools/verify_pair.py \
+            --boot "$STAGE/boot.img" \
+            --userdata "$WORK/userdata/userdata-root.img" \
+            --data "$STAGE/data.dbr" \
+            --json "$STAGE/userdata-root.json" \
+            --sums "$STAGE/SHA256SUMS" \
+            --tiano "$TIANO" \
+            --require-tiano
 
       - name: Collect the text logs
         if: always()
