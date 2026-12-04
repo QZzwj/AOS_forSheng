@@ -250,6 +250,20 @@ jobs:
           git -C UniXNU-sheng apply "$GITHUB_WORKSPACE/builder/.github/patches/probe-split-device.patch"
           git -C UniXNU diff --stat
           git -C UniXNU-sheng diff --stat
+          # Gate: the engine asks patch-xnu-entry-probe.py for --report and needs the
+          # -fomit-frame-pointer compile so 0xa37 B fits. If the device patch hit a
+          # different script revision it can apply "successfully" and still leave a
+          # script without either, and the build only dies 20 minutes later inside
+          # package.sh with "unrecognized arguments: --report". Pin the result here.
+          want=bae6914fcd42cbc681e85282f7109e895b0d9f46bf94d5b0ad7c42e55ac1b4ce
+          got=$(shasum -a 256 UniXNU-sheng/scripts/patch-xnu-entry-probe.py | awk '{print $1}')
+          if [ "$got" != "$want" ]; then
+            echo "::error::patch-xnu-entry-probe.py is $got, expected $want: the device patch did not apply"
+            exit 1
+          fi
+          grep -q '"entry_probe" = true' UniXNU-sheng/board.toml || { echo '::error::board.toml has no "entry_probe" = true'; exit 1; }
+          grep -q '"panic_screen" = true' UniXNU-sheng/board.toml || { echo '::error::board.toml lost "panic_screen" = true'; exit 1; }
+          echo "entry probe patch verified: $(shasum -a 256 UniXNU-sheng/scripts/patch-xnu-entry-probe.py | awk '{print $1}')"
 
       # The macOS Data flush starts its heavy synchronous writes around 96-98 s of a boot. The UFS
       # host used to look at the doorbell once: the controller retires the bit a moment after the
@@ -565,6 +579,62 @@ jobs:
           cd UniXNU-sheng
           scripts/package.sh --os "$OS_PROFILE" --uefi ../uefi-sheng
           df -g /
+
+      # The loader boots EFI/UniXNU/Payloads/kernel.macho out of the ramdisk, and payload.py
+      # builds that entry by copying $WORK/kernel/kernel.macho and patching it in place. Two
+      # things can slip silently: a stale FAT entry (ships the previous kernel) and a patch
+      # that never ran (ships the plain kernel). Check the volume itself, not the build tree.
+      # boot.img wraps the same volume as uefi-chunks, which needs TianoCompress to unpack, and
+      # this workflow does not build BaseTools - so the volume check is the one that always runs.
+      - name: Check the payload volume carries this run's patched kernel
+        run: |
+          set -euo pipefail
+          S=builder/.github/scripts/boot_kernel_sha.py
+          STAGED="$WORK/payload/stage/EFI/UniXNU/Payloads/kernel.macho"
+          out=$(python3 "$S" "$WORK/payload/payload.img" EFI/UniXNU/Payloads/kernel.macho "$STAGED")
+          echo "$out"
+          if [ "$(printf '%s\n' "$out" | tail -n 1)" != "MATCH" ]; then
+            echo "::error::payload.img does not carry $STAGED"
+            exit 1
+          fi
+          if [ ! -f "$STAGED.probe.json" ]; then
+            echo "::error::$STAGED.probe.json is missing: the entry probe never reported"
+            exit 1
+          fi
+          python3 - "$WORK/kernel/kernel.macho" "$STAGED" "$STAGED.probe.json" <<'PY'
+          import hashlib, json, sys
+
+          build, staged, report = sys.argv[1:4]
+
+          def sha(path):
+              with open(path, 'rb') as handle:
+                  return hashlib.sha256(handle.read()).hexdigest()
+
+          plain, patched = sha(build), sha(staged)
+          record = json.load(open(report))
+          print(f'build kernel  {plain}')
+          print(f'staged kernel {patched}')
+          print('probe_injected=%s panic_screen=%s candidates=%s stages=%s' % (
+              record.get('probe_injected'), record.get('panic_screen'),
+              record.get('candidates', {}).get('count'), record.get('stages')))
+          problems = []
+          if plain == patched:
+              problems.append('the staged kernel equals the unpatched build kernel: the entry probe never ran')
+          if record.get('kernel_sha256') != patched:
+              problems.append('the probe record was written for a different kernel')
+          if record.get('probe_injected') is not True:
+              problems.append('probe_injected is not true')
+          if record.get('panic_screen') is not True:
+              problems.append('panic_screen is not true')
+          if record.get('candidates', {}).get('count') != 1:
+              problems.append('the probe did not find exactly one candidate')
+          if record.get('stages') != [1, 2]:
+              problems.append('stages are %s, expected [1, 2]' % (record.get('stages'),))
+          if problems:
+              print('::error::' + '; '.join(problems))
+              raise SystemExit(1)
+          print('payload kernel verified: patched, probed, panic screen kept')
+          PY
 
       - name: Drop any remaining AEA archive
         run: |
