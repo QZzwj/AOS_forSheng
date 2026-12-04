@@ -249,6 +249,14 @@ def main():
         print(("PASS " if ok else "FAIL ") + name + (": " + detail if detail else ""))
         return ok
 
+    skipped = []
+
+    def skip(name, detail=""):
+        # A check that could not run is not a check that passed. Print it loudly,
+        # keep it out of the pass count, and let the caller see it in the summary.
+        skipped.append(name)
+        print("SKIP " + name + (": " + detail if detail else ""))
+
     # 1. artifact hashes
     sums = read_sums(sums_path) if os.path.isfile(sums_path) else {}
     info = {}
@@ -267,7 +275,7 @@ def main():
             got = sha256_file(path)
             check(f"hash {fname}", got == want, got[:16] + (" == " if got == want else " != ") + want[:16])
         else:
-            check(f"hash {fname}", True, "no reference hash (skipped)")
+            skip(f"hash {fname}", "no reference hash in SHA256SUMS/build-info.json")
 
     if not os.path.isfile(json_path):
         print(f"FAIL input: {json_path} missing")
@@ -291,6 +299,7 @@ def main():
 
     payload_blob = None
     anchor_source = ""
+    tiano_verified = True
     try:
         tiano = find_tiano(args.tiano)
         workdir = tempfile.mkdtemp(prefix="verify-pair-")
@@ -306,8 +315,10 @@ def main():
             check("boot ramdisk -> payload", False, str(exc))
             return 1
         if os.path.isfile(payload_path):
-            check("boot ramdisk == payload.img", True,
-                  f"skipped Tiano ({exc}); using payload.img bound by SHA256SUMS")
+            tiano_verified = False
+            skip("boot ramdisk == payload.img",
+                 f"Tiano toolchain not provisioned ({exc}); boot->payload equivalence "
+                 "NOT verified, anchors fall back to payload.img bound by SHA256SUMS")
             payload_blob = open(payload_path, "rb").read()
             anchor_source = "payload.img (fallback, hash-bound)"
         else:
@@ -421,7 +432,12 @@ def main():
     if failed:
         print(f"RESULT FAIL ({len(failed)} checks): " + ", ".join(failed))
         return 1
-    print(f"RESULT OK ({len(results)} checks) anchor={short}")
+    suffix = ""
+    if skipped:
+        suffix = f", SKIPPED: {', '.join(skipped)}"
+    if not tiano_verified:
+        suffix += " [tiano NOT verified]"
+    print(f"RESULT OK ({len(results)} checks) anchor={short}{suffix}")
     return 0
 
 
