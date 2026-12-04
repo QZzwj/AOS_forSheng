@@ -40,6 +40,10 @@ on:
         description: Also build userdata-root.img (about 16.4 GiB); requires the full root policies
         type: boolean
         default: true
+      apply_panic_dump:
+        description: Apply bootlog-panic-dump.patch (the transport-failure dump); false keeps the UFS patches and leaves only the dump out
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -60,6 +64,7 @@ env:
   # out/<board>/<resolved profile>/<defconfig without _defconfig>
   WORK: UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos
   BUILD_USERDATA: ${{ inputs.build_userdata }}
+  APPLY_PANIC_DUMP: ${{ inputs.apply_panic_dump }}
   UNIXNU_IPSW_JOBS: "16"
   UNIXNU_UNIQUE_CHIP_ID: ${{ inputs.unique_chip_id }}
   UNIXNU_LAB_PASSWORD: "123456"
@@ -250,7 +255,9 @@ jobs:
       # last-ditch flush through the reserved slot after the first failure, and boot_log_panic_flush puts the
       # live message buffer and the driver's own failure line (dbw/dbt included) into the reserved slot.
       # This half lands in the UniXNU-sheng repository root, so it is a separate patch from the ShengUfs one.
+      # apply_panic_dump=false leaves this step out and keeps the UFS stack: one variable, the dump path only.
       - name: Record a transport failure in the boot log
+        if: inputs.apply_panic_dump
         run: |
           set -euo pipefail
           git -C UniXNU-sheng apply --check "$GITHUB_WORKSPACE/builder/.github/patches/bootlog-panic-dump.patch"
@@ -527,8 +534,10 @@ jobs:
             gop-scanout-layer.patch
             gop-scanout-layer-device.patch
             ufs-doorbell-retire.patch
-            bootlog-panic-dump.patch
           )
+          # The diagnostic variant drops only the dump patch; ufs-doorbell-retire.patch
+          # stays, so the single variable is the failure-dump path, not the UFS stack.
+          if [ "$APPLY_PANIC_DUMP" = "true" ]; then patches+=(bootlog-panic-dump.patch); fi
           {
             printf '['
             first=1
@@ -624,6 +633,7 @@ jobs:
               'builder_head': os.environ.get('BUILDER_HEAD'),
               'post_patch_tree_sha256': os.environ.get('POST_PATCH_TREE_SHA256'),
               'applied_patches': json.loads(os.environ.get('APPLIED_PATCHES', '[]')),
+              'panic_dump_applied': os.environ.get('APPLY_PANIC_DUMP') == 'true',
               'os_profile': manifest.get('os_profile'),
               'configuration': manifest.get('configuration'),
               'device': manifest.get('device'),
