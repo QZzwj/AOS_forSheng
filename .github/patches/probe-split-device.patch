@@ -10,3 +10,148 @@ index 60a5c61..7ca4620 100644
  "kernel_args" = ["-v", "serial=3", "debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0", "native-source-storage=1", "native-ufs-root=1", "offline-mobile-graphics-load=1", "offline-mobile-graphics-client=1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-unit-scale=2", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-cpu-present=1", "offline-legacy-phase=4", "offline-key-events=1", "aks=1", "aks-sls=3", "offline-hid-input=1", "offline-hid-home=1", "touch=4", "touch-hid=1", "buttons=1", "keyboard=1", "log=1", "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1", "data-persist=2", "adsp=2", "audio=12", "wifi=5", "bluetooth=1", "backlight=1", "cpufreq=4", "gpu-power=9", "gpu-metal=1", "fb-gpu=1", "fb-bgra=1", "dpu-scanout=2", "no-lc=1", "vsync=120", "vsync-fixed=1", "gpu-dcvs=1", "disable-watchdogd=1", "lite=1", "gpu-addon=1", "usb=1", "appsync=1"]
  
  [payload.runtime]
+diff --git a/scripts/patch-xnu-entry-probe.py b/scripts/patch-xnu-entry-probe.py
+index b6fe5f8..393c83f 100644
+--- a/scripts/patch-xnu-entry-probe.py
++++ b/scripts/patch-xnu-entry-probe.py
+@@ -30,6 +30,8 @@ expected original instruction first, and the tool refuses a kernel that does
+ not match. Offsets are specific to the kernel built by build-xnu-4k-baseline.sh.
+ """
+ import argparse
++import hashlib
++import json
+ import os
+ import struct
+ import subprocess
+@@ -216,7 +218,8 @@ def assemble_c(source, va, workdir, symbols):
+         if flush is not None:
+             definitions.append(f'-DPANIC_FLUSH={flush:#x}UL')
+     subprocess.run([clang, '--target=aarch64-none-elf', '-ffreestanding', '-fno-builtin', '-fno-stack-protector',
+-                    '-mgeneral-regs-only', '-fno-pic', '-mcmodel=tiny', '-Oz', f'-DVINFO={VINFO_VA:#x}UL',
++                    '-mgeneral-regs-only', '-fno-pic', '-mcmodel=tiny', '-Oz', '-fomit-frame-pointer',
++                    f'-DVINFO={VINFO_VA:#x}UL',
+                     *definitions, f'-I{font_dir}', '-c', source, '-o', obj], check=True)
+     script = workdir / 'panic.ld'
+     script.write_text('SECTIONS { . = %#x; .text : { *(.text.a_entry) *(.text.a_common) *(.text*) *(.rodata*) } /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) *(.ARM.*) } }\n' % va)
+@@ -295,6 +298,68 @@ def unixthread_pc(data):
+     raise SystemExit('No LC_UNIXTHREAD in kernel')
+ 
+ 
++def find_sctlr(data, scope_start, scope_size):
++    """Every SCTLR_EL1 enable sequence in [scope_start, scope_start + scope_size).
++
++    The sequence is `msr SCTLR_EL1, x0` (0xD5181000), `isb` (0xD5033FDF), and the
++    CPACR_EL1 write (0xD5181040) 0x24 bytes later; +0x20 is `mov x0, #0x300000`.
++    Secondary-CPU and arm_vm_init paths can carry the same sequence, so callers
++    must require exactly one hit instead of taking the first.
++    """
++    def word(at):
++        try:
++            return struct.unpack_from('<I', data, file_offset(at))[0]
++        except SystemExit:
++            return None
++    found = []
++    for va in range(scope_start, scope_start + scope_size, 4):
++        if (word(va) == 0xD5181000 and
++                word(va + 4) == 0xD5033FDF and
++                word(va + 0x20) == 0xD2A00600 and
++                word(va + 0x24) == 0xD5181040):
++            found.append(va)
++    return found
++
++
++def candidate_context(data, va):
++    """Four instructions either side of a candidate, for the failure report."""
++    def word(at):
++        try:
++            return struct.unpack_from('<I', data, file_offset(at))[0]
++        except SystemExit:
++            return None
++    lines = []
++    for delta in (-16, -12, -8, -4, 0, 4, 8, 12):
++        at = va + delta
++        value = word(at)
++        body = f'{value:#010x}' if value is not None else '<unmapped>'
++        lines.append(f'    {"->" if delta == 0 else "  "} {at:#x}: {body}')
++    return '\n'.join(lines)
++
++
++SCTLR_SCOPE = {}
++
++
++def require_one_sctlr(data, scope_start, scope_size, scope_name):
++    candidates = find_sctlr(data, scope_start, scope_size)
++    SCTLR_SCOPE.update({'scope': scope_name, 'start': f'{scope_start:#x}', 'size': f'{scope_size:#x}',
++                        'count': len(candidates), 'vas': [f'{va:#x}' for va in candidates]})
++    print(f'SCTLR candidates={len(candidates)} in {scope_name} '
++          f'[{scope_start:#x}, {scope_start + scope_size:#x})')
++    for index, va in enumerate(candidates):
++        print(f'  [{index}] {va:#x}')
++        print(candidate_context(data, va))
++    if not candidates:
++        raise SystemExit(f'No SCTLR enable sequence in {scope_name}; refusing a guessed MMU site')
++    if len(candidates) > 1:
++        raise SystemExit(
++            f'{len(candidates)} SCTLR enable sequences in {scope_name}; refusing to pick one: '
++            + ', '.join(f'{va:#x}' for va in candidates))
++    print('  reason: the only msr SCTLR_EL1/isb/+0x20 mov x0,#0x300000/+0x24 msr CPACR_EL1 '
++          f'sequence in {scope_name}')
++    return candidates[0]
++
++
+ def rebase(kernel, data):
+     """The probe sites are fixed offsets from the entry; shift them for another kernel build.
+ 
+@@ -318,19 +383,15 @@ def rebase(kernel, data):
+         # Native bootstrap table-capacity checks can grow before SCTLR setup.
+         # Locate the unique instruction sequence in this bounded entry body;
+         # do not assume a constant offset from the Mach-O entry point.
+-        matches = []
+-        for va in range(START_FIRST_CPU, START_FIRST_CPU + 0x1000, 4):
+-            def instruction(at):
+-                return struct.unpack_from('<I', data, file_offset(at))[0]
+-            if (instruction(va) == 0xD5181000 and
+-                    instruction(va + 4) == 0xD5033FDF and
+-                    instruction(va + 0x20) == 0xD2A00600 and
+-                    instruction(va + 0x24) == 0xD5181040):
+-                matches.append(va)
+-        if len(matches) != 1:
+-            raise SystemExit('Require one verified SCTLR/ISB/CPACR entry sequence')
+-        MMU_ENABLE_VA = matches[0]
+-        AFTER_MMU_VA = MMU_ENABLE_VA + 0x20
++        scope_start, scope_size = START_FIRST_CPU, 0x1000
++        scope_name = '_start_first_cpu..+0x1000'
++    else:
++        # A kernel collection is stripped: search the same pattern over the entry
++        # body instead of trusting the constant offsets above.
++        scope_start, scope_size = ENTRY_VA, 0x4000
++        scope_name = 'entry..entry+0x4000 (no symbols)'
++    MMU_ENABLE_VA = require_one_sctlr(data, scope_start, scope_size, scope_name)
++    AFTER_MMU_VA = MMU_ENABLE_VA + 0x20
+     if '_panic' in names and '_vinfo' in names:
+         PANIC_VA = names['_panic']
+         # Board diagnostics seed this ABI-compatible prefix from valid console
+@@ -376,6 +437,7 @@ def main():
+     parser.add_argument('--no-reset', action='store_true', help='no reset probe at all')
+     parser.add_argument('--occurrence', type=int, default=1, help='which call to SYMBOL (1 = first)')
+     parser.add_argument('--in', dest='function', default='_arm_init', help='function that makes the call (default _arm_init)')
++    parser.add_argument('--report', type=Path, help='write the probe record (sites, candidate assertions) as JSON here')
+     args = parser.parse_args()
+     if args.reset_before and not args.reset_after:
+         raise SystemExit('--reset-before requires --reset-after')
+@@ -444,6 +506,15 @@ def main():
+         description += f', panic screen ({len(code):#x} bytes at {entry:#x}; common funnel at {common:#x})'
+     args.kernel.write_bytes(data)
+     print(f'patched {args.kernel.name}: stage 1 blue bar, stage 2 magenta bar, {description}')
++    if args.report:
++        record = {'probe_injected': True, 'kernel': str(args.kernel),
++                  'kernel_sha256': hashlib.sha256(data).hexdigest(),
++                  'stages': [stage for _, stage, _ in sites],
++                  'sites': {f'{site:#x}': stage for site, stage, _ in sites},
++                  'candidates': SCTLR_SCOPE, 'panic_screen': bool(args.panic_screen),
++                  'reset': description}
++        args.report.write_text(json.dumps(record, indent=2, sort_keys=True) + '\n')
++        print(f'report {args.report}: SCTLR candidates={SCTLR_SCOPE.get("count")}')
+ 
+ if __name__ == '__main__':
+     main()

@@ -237,6 +237,10 @@ jobs:
       # The entry probe was reachable only through panic_screen, so turning the panic screen
       # off for this kernel silently dropped the stage 1/2 bars as well. entry_probe is its
       # own key now; patch the engine and the board together so the manifest records both.
+      # The device side of the same patch teaches patch-xnu-entry-probe.py the --report record
+      # the engine now asks for, and builds the panic renderer with -fomit-frame-pointer:
+      # 0xa37 B fits the 0xa40 B left behind the stage caves, so the screen no longer has to
+      # be disabled to get a payload.
       - name: Split the entry probe from the panic screen
         run: |
           set -euo pipefail
@@ -510,30 +514,6 @@ jobs:
           print(f'{dropped} AEA archives dropped, {kept} kept')
           PY
           df -g /
-
-      - name: Disable the panic screen
-        run: |
-          set -euo pipefail
-          # The kernel keeps 0xb00 bytes of zero padding behind the entry-probe caves. Stage 1
-          # (92 B) and stage 2 (96 B) leave 0xa40 B for the panic renderer, and the current
-          # clang -Oz output is 0xa4f B: 15 B over, so patch-xnu-entry-probe.py refuses to patch
-          # and the payload stage aborts. The renderer is a diagnostic; entry_probe (its own
-          # key since probe-split.patch) keeps both boot-progress bars while this step drops
-          # only the panic text screen. Before that split the two shared one branch, so this
-          # step silently dropped the bars too. The device kernel is not a source-crypto
-          # kernel, so the sealing step inside the same branch does not apply.
-          # Re-enable by deleting this step once upstream widens the padding.
-          python3 - <<'PY'
-          from pathlib import Path
-          path = Path('UniXNU-sheng/board.toml')
-          text = path.read_text()
-          old = '"panic_screen" = true'
-          if text.count(old) != 1:
-              raise SystemExit('board.toml does not carry exactly one "panic_screen" = true')
-          path.write_text(text.replace(old, '"panic_screen" = false', 1))
-          print('panic_screen disabled for this build')
-          PY
-          grep -n 'panic_screen' UniXNU-sheng/board.toml
 
       - name: Record the post-patch source trees
         run: |
