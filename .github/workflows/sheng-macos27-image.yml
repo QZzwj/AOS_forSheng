@@ -594,6 +594,7 @@ jobs:
           df -g /
 
       - name: Stage the image files
+        id: stage
         run: |
           set -euo pipefail
           STAGE="$RUNNER_TEMP/IMAGES"
@@ -657,6 +658,70 @@ jobs:
               handle.write('\n')
           print(json.dumps(record['files'], indent=2, sort_keys=True))
           PY
+
+          python3 - "$STAGE" <<'PY'
+          import hashlib, json, os, sys
+
+          stage = sys.argv[1]
+
+          def digest(path):
+              h = hashlib.sha256()
+              with open(path, 'rb') as handle:
+                  for block in iter(lambda: handle.read(8 << 20), b''):
+                      h.update(block)
+              return h.hexdigest()
+
+          payload = os.path.join(stage, 'payload.img')
+          blob = open(payload, 'rb').read()
+          anchors = []
+          index = blob.find(b'VROOTKEY')
+          while index >= 0:
+              if index + 395 <= len(blob) and blob[index + 392:index + 395] == b'\x01\x00\x01':
+                  anchors.append(blob[index + 8:index + 392])
+              index = blob.find(b'VROOTKEY', index + 1)
+          if not anchors:
+              raise SystemExit('stage: payload.img has no VROOTKEY anchor')
+          if len({bytes(a) for a in anchors}) != 1:
+              raise SystemExit('stage: payload.img carries %d different anchors' % len(set(anchors)))
+          full = hashlib.sha256(anchors[0]).hexdigest()[:16]
+          short = full[:8]
+
+          files = {}
+          for name in ('boot.img', 'payload.img', 'data.dbr', 'kernel.macho'):
+              path = os.path.join(stage, name)
+              if os.path.isfile(path):
+                  files[name] = {'bytes': os.path.getsize(path), 'sha256': digest(path)}
+
+          manifest_json = os.path.join(stage, 'userdata-root.json')
+          if os.path.isfile(manifest_json):
+              meta = json.load(open(manifest_json, encoding='utf-8'))
+              files['userdata-root.img'] = {
+                  'bytes': meta['image_bytes'],
+                  'sha256': meta['image_sha256'],
+                  'note': 'hashed by the builder; verify_pair.py recomputes it',
+              }
+
+          manifest = {
+              'anchor': short,
+              'anchor_full': full,
+              'candidate': os.environ.get('CANDIDATE', ''),
+              'commit': os.environ.get('GITHUB_SHA', ''),
+              'ref': os.environ.get('GITHUB_REF_NAME', ''),
+              'retention_note': 'artifacts named sheng-<anchor>-*; never mix anchors',
+              'run_attempt': os.environ.get('GITHUB_RUN_ATTEMPT', ''),
+              'run_id': os.environ.get('GITHUB_RUN_ID', ''),
+              'files': files,
+          }
+          with open(os.path.join(stage, 'manifest.json'), 'w') as handle:
+              json.dump(manifest, handle, indent=2, sort_keys=True)
+              handle.write('\n')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as handle:
+              handle.write('anchor=%s\n' % short)
+          with open(os.environ['GITHUB_ENV'], 'a') as handle:
+              handle.write('ANCHOR=%s\n' % short)
+          print('ANCHOR=%s (%s)' % (short, full))
+          print(json.dumps(files, indent=2, sort_keys=True))
+          PY
           ( cd "$STAGE" && shasum -a 256 -- * > SHA256SUMS )
           ls -lh "$STAGE"
           echo "STAGE=$STAGE" >> "$GITHUB_ENV"
@@ -677,6 +742,7 @@ jobs:
             --data "$STAGE/data.dbr" \
             --json "$STAGE/userdata-root.json" \
             --sums "$STAGE/SHA256SUMS" \
+            --manifest "$STAGE/manifest.json" \
             --tiano "$TIANO" \
             --require-tiano
 
@@ -750,17 +816,45 @@ jobs:
       - name: Upload the image files
         uses: actions/upload-artifact@v4
         with:
-          name: sheng-macos27-images
+          name: sheng-${{ steps.stage.outputs.anchor }}-images
           path: ${{ runner.temp }}/IMAGES/*
           if-no-files-found: error
           retention-days: 3
           compression-level: 0
 
+      - name: Upload the boot image on its own
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-${{ steps.stage.outputs.anchor }}-boot
+          path: ${{ runner.temp }}/IMAGES/boot.img
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+
+      - name: Upload data.dbr on its own
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-${{ steps.stage.outputs.anchor }}-data.dbr
+          path: ${{ runner.temp }}/IMAGES/data.dbr
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+
+      - name: Upload the pairing manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-${{ steps.stage.outputs.anchor }}-manifest
+          path: |
+            ${{ runner.temp }}/IMAGES/manifest.json
+            ${{ runner.temp }}/IMAGES/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 30
+
       - name: Upload userdata part 1
         if: inputs.build_userdata
         uses: actions/upload-artifact@v4
         with:
-          name: sheng-userdata-1
+          name: sheng-${{ steps.stage.outputs.anchor }}-userdata-1
           path: ${{ runner.temp }}/userdata-chunk-1
           if-no-files-found: ignore
           retention-days: 3
@@ -770,7 +864,7 @@ jobs:
         if: inputs.build_userdata
         uses: actions/upload-artifact@v4
         with:
-          name: sheng-userdata-2
+          name: sheng-${{ steps.stage.outputs.anchor }}-userdata-2
           path: ${{ runner.temp }}/userdata-chunk-2
           if-no-files-found: ignore
           retention-days: 3
@@ -780,7 +874,7 @@ jobs:
         if: inputs.build_userdata
         uses: actions/upload-artifact@v4
         with:
-          name: sheng-userdata-3
+          name: sheng-${{ steps.stage.outputs.anchor }}-userdata-3
           path: ${{ runner.temp }}/userdata-chunk-3
           if-no-files-found: ignore
           retention-days: 3

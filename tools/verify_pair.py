@@ -9,6 +9,7 @@ Checks, in order, and fails fast with a non-zero exit code:
      exactly the window hashes recorded in userdata-root.json
   5. every userdata window / .vroot segment hashes to its recorded value
   6. data.dbr hashes to its recorded value (and carries no inline anchor)
+  7. the staged manifest names the same anchor and the same file hashes
 
 Every hash is recomputed from the artifact bytes here; the userdata-side
 USERDATA.sha256 file is never trusted, because it has been observed copied
@@ -219,6 +220,9 @@ def main():
     ap.add_argument("--data", required=True)
     ap.add_argument("--json")
     ap.add_argument("--sums")
+    ap.add_argument("--manifest",
+                    help="manifest.json written when the artifacts were staged; "
+                         "checks its anchor and per-file hashes")
     ap.add_argument("--tiano")
     ap.add_argument("--require-tiano", action="store_true",
                     help="fail instead of falling back to payload.img when Tiano is missing")
@@ -379,6 +383,38 @@ def main():
     check("data.dbr carries no inline anchor",
           scan_anchor(args.data, "data.dbr") is None,
           "expected: policy headers live in boot image, not data.dbr")
+
+    # 7. staged manifest
+    if args.manifest:
+        if not os.path.isfile(args.manifest):
+            print(f"FAIL input: {args.manifest} missing")
+            return 2
+        manifest = json.load(open(args.manifest, encoding="utf-8"))
+        short8 = short[:8]
+        anchor_seen = manifest.get("anchor")
+        anchor_full = manifest.get("anchor_full")
+        check("manifest anchor",
+              anchor_full == short if anchor_full else anchor_seen == short8,
+              f"manifest {anchor_full or anchor_seen} vs boot {short}")
+        known = {
+            "boot.img": args.boot,
+            "data.dbr": args.data,
+            "userdata-root.img": args.userdata,
+            "payload.img": payload_path,
+            "kernel.macho": kernel_path,
+        }
+        for name in sorted(manifest.get("files", {})):
+            record = manifest["files"][name]
+            path = known.get(name)
+            if not path or not os.path.isfile(path):
+                check(f"manifest {name}", False, "listed in manifest but not available here")
+                continue
+            got_sha = ud_sha if name == "userdata-root.img" else sha256_file(path)
+            got_size = os.path.getsize(path)
+            ok = got_sha == record.get("sha256") and got_size == record.get("bytes")
+            check(f"manifest {name}", ok,
+                  f"{got_sha[:16]} / {str(got_size)} B"
+                  + ("" if ok else f" != {str(record.get('sha256'))[:16]} / {record.get('bytes')} B"))
 
     failed = [name for name, ok, _ in results if not ok]
     print()
