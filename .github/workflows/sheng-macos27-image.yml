@@ -40,10 +40,6 @@ on:
         description: Also build userdata-root.img (about 16.4 GiB); requires the full root policies
         type: boolean
         default: true
-      apply_panic_dump:
-        description: Apply bootlog-panic-dump.patch (the transport-failure dump); false keeps the UFS patches and leaves only the dump out
-        type: boolean
-        default: true
 
 permissions:
   contents: read
@@ -64,7 +60,6 @@ env:
   # out/<board>/<resolved profile>/<defconfig without _defconfig>
   WORK: UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos
   BUILD_USERDATA: ${{ inputs.build_userdata }}
-  APPLY_PANIC_DUMP: ${{ inputs.apply_panic_dump }}
   UNIXNU_IPSW_JOBS: "16"
   UNIXNU_UNIQUE_CHIP_ID: ${{ inputs.unique_chip_id }}
   UNIXNU_LAB_PASSWORD: "123456"
@@ -141,29 +136,6 @@ jobs:
           path: UniXNU-sheng
           submodules: recursive
 
-      # The stock board gives macOS a 6 GiB bootstrap window.  The current
-      # firmware memory map describes the high DRAM bank as 0x8C0000000 +
-      # 0x140000000 (5 GiB), so DarwinBoot cannot fit a 6 GiB window there.
-      # Keep the window inside the mapped bank: 0x880000000 + 0x130000000
-      # ends at 0x9B0000000, below the high-bank end at 0xA00000000.  This is
-      # the same 4864 MiB configuration that reaches the macOS desktop on the
-      # 8 GiB sheng.
-      - name: Fit the macOS window in the 5 GiB high bank
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          from pathlib import Path
-          path = Path('UniXNU-sheng/board.toml')
-          text = path.read_text()
-          old = '"owned_memory_size" = "0x180000000"'
-          new = '"owned_memory_size" = "0x130000000"'
-          if text.count(old) != 1:
-              raise SystemExit(f'{path}: expected exactly one 6 GiB macOS window, found {text.count(old)}')
-          path.write_text(text.replace(old, new, 1))
-          print(f'{path}: macOS owned_memory_size -> 0x130000000 (4864 MiB)')
-          PY
-          grep -n 'owned_memory_size' UniXNU-sheng/board.toml
-
       - name: Patch the reboot-reason mark and the lab account
         run: |
           set -euo pipefail
@@ -229,42 +201,6 @@ jobs:
           git -C UniXNU/drivers/GopFramebuffer diff --stat
           git -C UniXNU-sheng diff --stat
 
-      # The macOS Data flush starts its heavy synchronous writes around 96-98 s of a boot. The UFS
-      # host used to look at the doorbell once: the controller retires the bit a moment after the
-      # response becomes visible, so the first look could still read it set, return kIOReturnBusy
-      # and poison the whole transport. From 110 s on APFS only saw "disk2s1: device is not ready"
-      # and cluster_push() failed with 16. Wait for the retirement, bounded at 200 ms, and only
-      # quarantine the host once that wait has proven the bit really is stuck. The same patch
-      # exports dbw=<retirements>/<longest us>/<poisoned> and dbt=<timeouts with the doorbell still
-      # set>/<timeouts with it retired> from native_ufs_stats_text(). dbw separates "the bit lingered
-      # and the retire absorbed it" from "the bit was stuck"; dbt separates "the device never
-      # answered" from "the answer never reached the UTRD". The last log write is at 96 s and
-      # hostSyncCache times out after 10 s, so the 110 s APFS avalanche fits a command that never
-      # completed, not a 200 ms linger - the counters say which.
-      - name: Retire the UFS doorbell before reusing a slot
-        run: |
-          set -euo pipefail
-          git -C UniXNU-sheng/drivers/ShengUfs apply --check "$GITHUB_WORKSPACE/builder/.github/patches/ufs-doorbell-retire.patch"
-          git -C UniXNU-sheng/drivers/ShengUfs apply "$GITHUB_WORKSPACE/builder/.github/patches/ufs-doorbell-retire.patch"
-          grep -n 'dbw=%llu/%lluus/%llu dbt=%llu/%llu' UniXNU-sheng/drivers/ShengUfs/NativeUfs.cpp
-          git -C UniXNU-sheng/drivers/ShengUfs diff --stat
-
-      # A transport failure has to leave a record on the medium, because the next boot can only read what the
-      # medium holds: the 98 s command that poisoned the host was refused by every later write, so the log
-      # stopped at 96 s and the counters that name the illness never landed. The writer now spends one
-      # last-ditch flush through the reserved slot after the first failure, and boot_log_panic_flush puts the
-      # live message buffer and the driver's own failure line (dbw/dbt included) into the reserved slot.
-      # This half lands in the UniXNU-sheng repository root, so it is a separate patch from the ShengUfs one.
-      # apply_panic_dump=false leaves this step out and keeps the UFS stack: one variable, the dump path only.
-      - name: Record a transport failure in the boot log
-        if: inputs.apply_panic_dump
-        run: |
-          set -euo pipefail
-          git -C UniXNU-sheng apply --check "$GITHUB_WORKSPACE/builder/.github/patches/bootlog-panic-dump.patch"
-          git -C UniXNU-sheng apply "$GITHUB_WORKSPACE/builder/.github/patches/bootlog-panic-dump.patch"
-          grep -n 'native_ufs_log_dump_begin' UniXNU-sheng/package/BootLog.c
-          git -C UniXNU-sheng diff --stat
-
       # SEC stamps the PMIC SDAM reboot-reason cell with "bootloader" (2) on every entry, so any
       # later reset - a plain macOS restart included - comes back up in fastboot instead of UEFI.
       # Keep the watchdog and the read-back check, but leave the cell at the normal-boot reason.
@@ -309,16 +245,9 @@ jobs:
       - name: Record the checked out revisions
         run: |
           set -euo pipefail
-          # core_ref/device_ref/uefi_ref may be branches, so record the commit
-          # that was actually checked out.  Two builds with the same refs can
-          # still differ; build-info.json must show why.
           for repo in UniXNU UniXNU-sheng uefi-sheng builder; do
             printf '%-14s %s\n' "$repo" "$(git -C "$repo" rev-parse HEAD)"
           done
-          echo "CORE_HEAD=$(git -C UniXNU rev-parse HEAD)" >> "$GITHUB_ENV"
-          echo "DEVICE_HEAD=$(git -C UniXNU-sheng rev-parse HEAD)" >> "$GITHUB_ENV"
-          echo "UEFI_HEAD=$(git -C uefi-sheng rev-parse HEAD)" >> "$GITHUB_ENV"
-          echo "BUILDER_HEAD=$(git -C builder rev-parse HEAD)" >> "$GITHUB_ENV"
 
       - uses: actions/setup-python@v5
         with:
@@ -514,47 +443,6 @@ jobs:
           PY
           grep -n 'panic_screen' UniXNU-sheng/board.toml
 
-      - name: Record the post-patch source trees
-        run: |
-          set -euo pipefail
-          # The patches and inline edits land in three repositories.  Hash the
-          # actual post-patch state, not just the checkout HEAD, so a build can
-          # be reproduced even when a patch file changes without a new commit.
-          record_tree() {
-            repo="$1"
-            {
-              git -C "$repo" status --porcelain=v1
-              git -C "$repo" diff HEAD --binary
-            } | shasum -a 256 | awk '{print $1}'
-          }
-          POST_PATCH_TREE_SHA256="$(record_tree UniXNU):$(record_tree UniXNU-sheng):$(record_tree uefi-sheng)"
-          echo "POST_PATCH_TREE_SHA256=$POST_PATCH_TREE_SHA256" >> "$GITHUB_ENV"
-
-          patches=(
-            gop-scanout-layer.patch
-            gop-scanout-layer-device.patch
-            ufs-doorbell-retire.patch
-          )
-          # The diagnostic variant drops only the dump patch; ufs-doorbell-retire.patch
-          # stays, so the single variable is the failure-dump path, not the UFS stack.
-          if [ "$APPLY_PANIC_DUMP" = "true" ]; then patches+=(bootlog-panic-dump.patch); fi
-          {
-            printf '['
-            first=1
-            for patch in "${patches[@]}"; do
-              path="builder/.github/patches/$patch"
-              [ -f "$path" ] || { echo "::error::missing patch $path"; exit 1; }
-              if [ "$first" -eq 0 ]; then printf ','; fi
-              first=0
-              printf '{"name":"%s","sha256":"%s"}' "$patch" "$(shasum -a 256 "$path" | awk '{print $1}')"
-            done
-            printf ']'
-          } > "$RUNNER_TEMP/applied-patches.json"
-          APPLIED_PATCHES="$(cat "$RUNNER_TEMP/applied-patches.json")"
-          echo "APPLIED_PATCHES=$APPLIED_PATCHES" >> "$GITHUB_ENV"
-          echo "post-patch tree: $POST_PATCH_TREE_SHA256"
-          echo "applied patches: $APPLIED_PATCHES"
-
       - name: Build the images
         id: build-images
         run: |
@@ -619,6 +507,9 @@ jobs:
                       h.update(block)
               return h.hexdigest()
 
+          def head(repo):
+              return subprocess.check_output(['git', '-C', repo, 'rev-parse', 'HEAD'], text=True).strip()
+
           manifest = json.load(open(os.path.join(stage, 'package.manifest.json')))
           record = {
               'created': subprocess.check_output(['date', '-u', '+%Y-%m-%dT%H:%M:%SZ'], text=True).strip(),
@@ -627,13 +518,10 @@ jobs:
               'core_ref': os.environ.get('CORE_REF'),
               'device_ref': os.environ.get('DEVICE_REF'),
               'uefi_ref': os.environ.get('UEFI_REF'),
-              'core_head': os.environ.get('CORE_HEAD'),
-              'device_head': os.environ.get('DEVICE_HEAD'),
-              'uefi_head': os.environ.get('UEFI_HEAD'),
-              'builder_head': os.environ.get('BUILDER_HEAD'),
-              'post_patch_tree_sha256': os.environ.get('POST_PATCH_TREE_SHA256'),
-              'applied_patches': json.loads(os.environ.get('APPLIED_PATCHES', '[]')),
-              'panic_dump_applied': os.environ.get('APPLY_PANIC_DUMP') == 'true',
+              'core_head': head('UniXNU'),
+              'device_head': head('UniXNU-sheng'),
+              'uefi_head': head('uefi-sheng'),
+              'builder_head': head('builder'),
               'os_profile': manifest.get('os_profile'),
               'configuration': manifest.get('configuration'),
               'device': manifest.get('device'),
