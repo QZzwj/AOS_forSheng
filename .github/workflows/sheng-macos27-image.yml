@@ -507,6 +507,45 @@ jobs:
           PY
           grep -n 'panic_screen' UniXNU-sheng/board.toml
 
+      - name: Record the post-patch source trees
+        run: |
+          set -euo pipefail
+          # The patches and inline edits land in three repositories.  Hash the
+          # actual post-patch state, not just the checkout HEAD, so a build can
+          # be reproduced even when a patch file changes without a new commit.
+          record_tree() {
+            repo="$1"
+            {
+              git -C "$repo" status --porcelain=v1
+              git -C "$repo" diff HEAD --binary
+            } | shasum -a 256 | awk '{print $1}'
+          }
+          POST_PATCH_TREE_SHA256="$(record_tree UniXNU):$(record_tree UniXNU-sheng):$(record_tree uefi-sheng)"
+          echo "POST_PATCH_TREE_SHA256=$POST_PATCH_TREE_SHA256" >> "$GITHUB_ENV"
+
+          patches=(
+            gop-scanout-layer.patch
+            gop-scanout-layer-device.patch
+            ufs-doorbell-retire.patch
+            bootlog-panic-dump.patch
+          )
+          {
+            printf '['
+            first=1
+            for patch in "${patches[@]}"; do
+              path="builder/.github/patches/$patch"
+              [ -f "$path" ] || { echo "::error::missing patch $path"; exit 1; }
+              if [ "$first" -eq 0 ]; then printf ','; fi
+              first=0
+              printf '{"name":"%s","sha256":"%s"}' "$patch" "$(shasum -a 256 "$path" | awk '{print $1}')"
+            done
+            printf ']'
+          } > "$RUNNER_TEMP/applied-patches.json"
+          APPLIED_PATCHES="$(cat "$RUNNER_TEMP/applied-patches.json")"
+          echo "APPLIED_PATCHES=$APPLIED_PATCHES" >> "$GITHUB_ENV"
+          echo "post-patch tree: $POST_PATCH_TREE_SHA256"
+          echo "applied patches: $APPLIED_PATCHES"
+
       - name: Build the images
         id: build-images
         run: |
@@ -583,6 +622,8 @@ jobs:
               'device_head': os.environ.get('DEVICE_HEAD'),
               'uefi_head': os.environ.get('UEFI_HEAD'),
               'builder_head': os.environ.get('BUILDER_HEAD'),
+              'post_patch_tree_sha256': os.environ.get('POST_PATCH_TREE_SHA256'),
+              'applied_patches': json.loads(os.environ.get('APPLIED_PATCHES', '[]')),
               'os_profile': manifest.get('os_profile'),
               'configuration': manifest.get('configuration'),
               'device': manifest.get('device'),
