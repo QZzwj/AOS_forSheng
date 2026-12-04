@@ -1,0 +1,100 @@
+diff --git a/scripts/unixnu/payload.py b/scripts/unixnu/payload.py
+index 1f76eb2..2cca36d 100644
+--- a/scripts/unixnu/payload.py
++++ b/scripts/unixnu/payload.py
+@@ -27,6 +27,18 @@ def paths(ctx):
+     return out, out / 'payload.img', out / 'payload.json'
+ 
+ 
++def probe_plan(spec):
++    """The entry probe is a separate switch from the panic screen it carries.
++
++    entry_probe keeps the stage bars when panic_screen is off (the renderer does not fit in
++    every kernel's padding). panic_screen cannot exist without the probe: its trampoline is
++    carved from the probe caves, so asking for the screen asks for the patch as well.
++    """
++    panic = bool(spec.get('panic_screen'))
++    probe = bool(spec.get('entry_probe') or panic or spec.get('entry_probe_reset_delay'))
++    return {'wanted': probe, 'panic_screen': panic, 'bars': probe, 'reset_delay': spec.get('entry_probe_reset_delay')}
++
++
+ def begin_build(ctx):
+     out = paths(ctx)[0]
+     out.mkdir(parents=True, exist_ok=True)
+@@ -189,11 +201,13 @@ def build(ctx, kernel=None):
+     payloads = stage / 'EFI/UniXNU/Payloads'
+     payloads.mkdir(parents=True)
+     shutil.copyfile(kernel, payloads / 'kernel.macho')
+-    # The entry probe (stage bars, optional reset) is wanted with either setting; the panic screen is only one part of it.
+-    if spec.get('panic_screen') or spec.get('entry_probe_reset_delay'):
++    plan = probe_plan(spec)
++    probe_wanted = plan['wanted']
++    probe_report = None
++    if probe_wanted:
+         probe = (['--reset-delay', str(int(spec['entry_probe_reset_delay']))]
+                  if spec.get('entry_probe_reset_delay') else ['--no-reset'])
+-        screen = ['--panic-screen'] if spec.get('panic_screen') else []
++        screen = ['--panic-screen'] if plan['panic_screen'] else []
+         if spec.get('entry_probe_reset_delay') and spec.get('entry_probe_reset_after'):
+             # Stage 4 in place of stage 3: reset after the Nth call to SYMBOL in FUNCTION.
+             probe += ['--reset-after', spec['entry_probe_reset_after'], '--in', spec.get('entry_probe_reset_in', '_arm_init'),
+@@ -201,8 +215,13 @@ def build(ctx, kernel=None):
+             if spec.get('entry_probe_reset_before'):
+                 # At the call site, without making the call (and without the delay).
+                 probe.append('--reset-before')
+-        run(['python3', ctx.tree / 'scripts/patch-xnu-entry-probe.py', payloads / 'kernel.macho', *screen, *probe],
++        probe_json = payloads / 'kernel.macho.probe.json'
++        run(['python3', ctx.tree / 'scripts/patch-xnu-entry-probe.py', payloads / 'kernel.macho', *screen, *probe,
++             '--report', probe_json],
+             cwd=ctx.tree, env=dict(os.environ, UNIXNU_UEFI=str(ctx.uefi or '')), log_file=ctx.logs / 'payload-patch.log')
++        probe_report = json.loads(probe_json.read_text())
++        if probe_report.get('probe_injected') is not True:
++            raise Error(f'{probe_json} does not record an injected probe')
+         # The probes rewrite instructions inside __text, which the source corecrypto POST hashes.
+         if b'_source_corecrypto14_bootstrap\0' in Path(kernel).read_bytes():
+             boot_args = ' '.join([line, *spec.get('install', {}).get('confirm_args', [])])
+@@ -284,6 +303,10 @@ def build(ctx, kernel=None):
+                    'adt_sha256': sha256_file(payloads / 'kernel.macho.adt'), 'kernel_args': line,
+                    'trust_cache_sha256': sha256_file(trust) if trust else None, 'gpu_addon_sha256': sha256_file(addon) if addon else None,
+                    'data_ramdisk_sha256': sha256_file(data) if data else None, 'skip_setup': bool(getattr(args, 'skip_setup', False)), 'panic_screen': bool(spec.get('panic_screen')),
++                   'probe_requested': probe_wanted,
++                   'probe_injected': bool(probe_report and probe_report.get('probe_injected')),
++                   'probe_candidates': (probe_report or {}).get('candidates'),
++                   'entry_probe': bool(spec.get('entry_probe')),
+                    'payload_sha256': sha256_file(image), 'payload_bytes': image.stat().st_size, 'hardware_tested': False}
+     report.write_text(json.dumps(data_report, indent=2) + '\n')
+     shutil.rmtree(stage)
+diff --git a/scripts/unixnu/pipeline.py b/scripts/unixnu/pipeline.py
+index 59f26ff..1aa99b7 100644
+--- a/scripts/unixnu/pipeline.py
++++ b/scripts/unixnu/pipeline.py
+@@ -25,6 +25,17 @@ def command_line(ctx):
+ 
+ 
+ def write_manifest(ctx, modules, patch_order, files):
++    report = payload.paths(ctx)[2]
++    payload_record = json.loads(report.read_text())
++    for key in ('probe_requested', 'probe_injected', 'probe_candidates', 'entry_probe', 'panic_screen'):
++        if key not in payload_record:
++            raise Error(f'{report} has no {key}: the payload step predates the probe record')
++    if payload_record['probe_requested']:
++        candidates = payload_record['probe_candidates'] or {}
++        if payload_record['probe_injected'] is not True:
++            raise Error(f'{report}: the entry probe was requested but not injected')
++        if candidates.get('count') != 1:
++            raise Error(f'{report}: SCTLR candidates={candidates.get("count")} in {candidates.get("scope")}; exactly one is required')
+     revisions = {}
+     for (kind, name), module in sorted(modules.items()):
+         revision = module.commit
+@@ -36,6 +47,11 @@ def write_manifest(ctx, modules, patch_order, files):
+         revisions[f'{kind}:{name}'] = revision
+     manifest = {'device': ctx.name, 'os_profile': ctx.work.parent.name, 'configuration': ctx.config_name,
+                 'revisions': revisions, 'patches': [str(path) for path in patch_order],
++                'probe_requested': payload_record['probe_requested'],
++                'probe_injected': payload_record['probe_injected'],
++                'probe_candidates': payload_record['probe_candidates'],
++                'entry_probe': payload_record['entry_probe'],
++                'panic_screen': payload_record['panic_screen'],
+                 'kernel_command_line': command_line(ctx),
+                 'kernel_command_line_bytes': len(command_line(ctx)),
+                 'outputs': {name: {'bytes': path.stat().st_size, 'sha256': sha256_file(path)} for name, path in files.items()}}

@@ -234,6 +234,19 @@ jobs:
           git -C UniXNU/drivers/GopFramebuffer diff --stat
           git -C UniXNU-sheng diff --stat
 
+      # The entry probe was reachable only through panic_screen, so turning the panic screen
+      # off for this kernel silently dropped the stage 1/2 bars as well. entry_probe is its
+      # own key now; patch the engine and the board together so the manifest records both.
+      - name: Split the entry probe from the panic screen
+        run: |
+          set -euo pipefail
+          git -C UniXNU apply --check "$GITHUB_WORKSPACE/builder/.github/patches/probe-split.patch"
+          git -C UniXNU apply "$GITHUB_WORKSPACE/builder/.github/patches/probe-split.patch"
+          git -C UniXNU-sheng apply --check "$GITHUB_WORKSPACE/builder/.github/patches/probe-split-device.patch"
+          git -C UniXNU-sheng apply "$GITHUB_WORKSPACE/builder/.github/patches/probe-split-device.patch"
+          git -C UniXNU diff --stat
+          git -C UniXNU-sheng diff --stat
+
       # The macOS Data flush starts its heavy synchronous writes around 96-98 s of a boot. The UFS
       # host used to look at the doorbell once: the controller retires the bit a moment after the
       # response becomes visible, so the first look could still read it set, return kIOReturnBusy
@@ -504,9 +517,11 @@ jobs:
           # The kernel keeps 0xb00 bytes of zero padding behind the entry-probe caves. Stage 1
           # (92 B) and stage 2 (96 B) leave 0xa40 B for the panic renderer, and the current
           # clang -Oz output is 0xa4f B: 15 B over, so patch-xnu-entry-probe.py refuses to patch
-          # and the payload stage aborts. The renderer is a diagnostic; this build keeps both
-          # boot-progress bars and drops the panic text screen. The device kernel is not a
-          # source-crypto kernel, so the sealing step inside the same branch does not apply.
+          # and the payload stage aborts. The renderer is a diagnostic; entry_probe (its own
+          # key since probe-split.patch) keeps both boot-progress bars while this step drops
+          # only the panic text screen. Before that split the two shared one branch, so this
+          # step silently dropped the bars too. The device kernel is not a source-crypto
+          # kernel, so the sealing step inside the same branch does not apply.
           # Re-enable by deleting this step once upstream widens the padding.
           python3 - <<'PY'
           from pathlib import Path
@@ -540,6 +555,8 @@ jobs:
             gop-scanout-layer.patch
             gop-scanout-layer-device.patch
             ufs-doorbell-retire.patch
+            probe-split.patch
+            probe-split-device.patch
           )
           # The diagnostic variant drops only the dump patch; ufs-doorbell-retire.patch
           # stays, so the single variable is the failure-dump path, not the UFS stack.
