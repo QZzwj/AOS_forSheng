@@ -618,17 +618,31 @@ jobs:
           count = candidates.get('count') if isinstance(candidates, dict) else candidates
           # A stock control package asks for no probe and no panic screen. Asserting the probe
           # unconditionally would block that package, and the next person would loosen the gate
-          # instead of the package. Assert only what this run asked the board for.
-          wants_probe = record.get('entry_probe_requested') is True or record.get('panic_screen_requested') is True
-          wants_screen = record.get('panic_screen_requested') is True
+          # instead of the package. Assert only what this run asked the board for -- but make the
+          # skip itself an event: a silent skip is how a gate stays green while testing nothing.
+          raw_entry = record.get('entry_probe_requested')
+          raw_screen = record.get('panic_screen_requested')
+          flags_known = isinstance(raw_entry, bool) and isinstance(raw_screen, bool)
+          wants_probe = raw_entry is True or raw_screen is True
+          wants_screen = raw_screen is True
           print(f'build kernel  {plain}')
           print(f'staged kernel {patched}')
           print(f'volume kernel {volume}')
           print('probe_injected=%s panic_screen=%s candidates=%s' % (
               record.get('probe_injected'), record.get('panic_screen_effective'), count))
-          print(f'requested: entry_probe={record.get("entry_probe_requested")} '
-                f'panic_screen={record.get("panic_screen_requested")}')
+          print(f'requested: entry_probe={raw_entry!r} panic_screen={raw_screen!r}')
           problems = []
+          # Allow-listed skip: both flags are explicitly false, i.e. a stock control package.
+          # Anything else that stops the probe assertions is a failure, not a pass.
+          if not flags_known:
+              mode = 'SKIP(reason=request_flags_missing)'
+              problems.append('entry_probe_requested/panic_screen_requested are not both booleans: '
+                              'a missing request flag must not read as "no probe requested"')
+          elif wants_probe:
+              mode = 'RUN(entry_probe=%s, panic_screen=%s)' % (raw_entry, raw_screen)
+          else:
+              mode = 'SKIP(reason=stock_control)'
+          print('probe_assertions: ' + mode)
           if patched is None:
               problems.append('the manifest has no payload_kernel_sha256: the staging step never recorded a kernel')
           elif patched != volume:
@@ -647,8 +661,7 @@ jobs:
           if record.get('kernel_sha256') != plain:
               print('::warning::the manifest was written for a different build kernel: '
                     f"{record.get('kernel_sha256')} is not {plain}")
-          print('payload kernel verified: volume matches the staged kernel'
-                + ('; patched, probed, panic screen kept' if wants_probe else '; no probe requested'))
+          print('payload kernel verified: volume matches the staged kernel; ' + mode)
           PY
 
           # The volume above is the intermediate one. Decode the final boot.img ramdisk and hash
