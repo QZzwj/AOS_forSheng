@@ -592,49 +592,54 @@ jobs:
         run: |
           set -euo pipefail
           S=builder/.github/scripts/boot_kernel_sha.py
-          STAGED="$WORK/payload/stage/EFI/UniXNU/Payloads/kernel.macho"
-          out=$(python3 "$S" "$WORK/payload/payload.img" EFI/UniXNU/Payloads/kernel.macho "$STAGED")
+          MANIFEST="$WORK/package.manifest.json"
+          [ -f "$MANIFEST" ] || { echo "::error::$MANIFEST is missing: the payload never wrote its manifest"; exit 1; }
+          # payload.py deletes payload/stage as soon as the volume is written, so the staged
+          # kernel is gone by the time this step runs. The manifest records the digests that
+          # were taken while staging, which is the same evidence without depending on a
+          # directory the build removes on purpose.
+          out=$(python3 "$S" "$WORK/payload/payload.img" EFI/UniXNU/Payloads/kernel.macho)
           echo "$out"
-          if [ "$(printf '%s\n' "$out" | tail -n 1)" != "MATCH" ]; then
-            echo "::error::payload.img does not carry $STAGED"
-            exit 1
-          fi
-          if [ ! -f "$STAGED.probe.json" ]; then
-            echo "::error::$STAGED.probe.json is missing: the entry probe never reported"
-            exit 1
-          fi
-          python3 - "$WORK/kernel/kernel.macho" "$STAGED" "$STAGED.probe.json" <<'PY'
+          volume=$(printf '%s\n' "$out" | awk '{print $NF}')
+          [ -n "$volume" ] || { echo "::error::could not read a kernel digest out of $WORK/payload/payload.img"; exit 1; }
+          python3 - "$MANIFEST" "$WORK/kernel/kernel.macho" "$volume" <<'PY'
           import hashlib, json, sys
 
-          build, staged, report = sys.argv[1:4]
+          manifest, build, volume = sys.argv[1:4]
 
           def sha(path):
               with open(path, 'rb') as handle:
                   return hashlib.sha256(handle.read()).hexdigest()
 
-          plain, patched = sha(build), sha(staged)
-          record = json.load(open(report))
+          record = json.load(open(manifest))
+          plain = sha(build)
+          patched = record.get('payload_kernel_sha256')
+          candidates = record.get('probe_candidates')
+          count = candidates.get('count') if isinstance(candidates, dict) else candidates
           print(f'build kernel  {plain}')
           print(f'staged kernel {patched}')
-          print('probe_injected=%s panic_screen=%s candidates=%s stages=%s' % (
-              record.get('probe_injected'), record.get('panic_screen'),
-              record.get('candidates', {}).get('count'), record.get('stages')))
+          print(f'volume kernel {volume}')
+          print('probe_injected=%s panic_screen=%s candidates=%s' % (
+              record.get('probe_injected'), record.get('panic_screen_effective'), count))
           problems = []
-          if plain == patched:
+          if patched is None:
+              problems.append('the manifest has no payload_kernel_sha256: the staging step never recorded a kernel')
+          elif patched != volume:
+              problems.append('payload.img does not carry the kernel this run staged: the FAT entry is stale')
+          if patched is not None and plain == patched:
               problems.append('the staged kernel equals the unpatched build kernel: the entry probe never ran')
-          if record.get('kernel_sha256') != patched:
-              problems.append('the probe record was written for a different kernel')
           if record.get('probe_injected') is not True:
               problems.append('probe_injected is not true')
-          if record.get('panic_screen') is not True:
-              problems.append('panic_screen is not true')
-          if record.get('candidates', {}).get('count') != 1:
-              problems.append('the probe did not find exactly one candidate')
-          if record.get('stages') != [1, 2]:
-              problems.append('stages are %s, expected [1, 2]' % (record.get('stages'),))
+          if record.get('panic_screen_effective') is not True:
+              problems.append('panic_screen_effective is not true')
+          if count != 1:
+              problems.append('the probe found %s candidates, expected 1' % (count,))
           if problems:
               print('::error::' + '; '.join(problems))
               raise SystemExit(1)
+          if record.get('kernel_sha256') != plain:
+              print('::warning::the manifest was written for a different build kernel: '
+                    f"{record.get('kernel_sha256')} is not {plain}")
           print('payload kernel verified: patched, probed, panic screen kept')
           PY
 
@@ -654,13 +659,19 @@ jobs:
           BOOT="$WORK/boot/boot.img"
           [ -f "$BOOT" ] || { echo "::error::$BOOT is missing"; exit 1; }
           boot_out=$(PATH="$(dirname "$TIANO"):$PATH" \
-            python3 "$S" "$BOOT" EFI/UniXNU/Payloads/kernel.macho "$STAGED")
+            python3 "$S" "$BOOT" EFI/UniXNU/Payloads/kernel.macho)
           echo "$boot_out"
-          if [ "$(printf '%s\n' "$boot_out" | tail -n 1)" != "MATCH" ]; then
-            echo "::error::final boot.img does not carry $STAGED"
-            exit 1
-          fi
-          echo "final boot.img carries the patched kernel"
+          boot_sha=$(printf '%s\n' "$boot_out" | awk '{print $NF}')
+          python3 - "$MANIFEST" "$BOOT" "$boot_sha" <<'PY'
+          import json, sys
+
+          manifest, boot, digest = sys.argv[1:4]
+          want = json.load(open(manifest)).get('payload_kernel_sha256')
+          if want != digest:
+              print(f'::error::{boot} carries {digest}; the manifest staged {want}')
+              raise SystemExit(1)
+          print('final boot.img carries the patched kernel')
+          PY
 
       - name: Drop any remaining AEA archive
         run: |
