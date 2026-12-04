@@ -736,7 +736,12 @@ jobs:
             exit 1
           fi
           echo "TianoCompress: $TIANO"
-          python3 tools/verify_pair.py \
+          # The builder repository is checked out under builder/, so the gate lives there.
+          test -f builder/tools/verify_pair.py || {
+            echo "::error::builder/tools/verify_pair.py is missing; the gate cannot run"
+            exit 1
+          }
+          python3 builder/tools/verify_pair.py \
             --boot "$STAGE/boot.img" \
             --userdata "$WORK/userdata/userdata-root.img" \
             --data "$STAGE/data.dbr" \
