@@ -10,6 +10,11 @@ Checks, in order, and fails fast with a non-zero exit code:
   5. every userdata window / .vroot segment hashes to its recorded value
   6. data.dbr hashes to its recorded value (and carries no inline anchor)
 
+Every hash is recomputed from the artifact bytes here; the userdata-side
+USERDATA.sha256 file is never trusted, because it has been observed copied
+between runs. The trust anchor is read from this run's own boot image, so no
+per-run key is ever written into this script.
+
 Exit codes: 0 all checks pass, 1 any check fails, 2 unusable input or missing tool.
 """
 import argparse
@@ -160,7 +165,7 @@ def find_anchor(blob, label):
         uniq = {blob[i:i + ANCHOR_LEN] for i in hits}
         if len(uniq) != 1:
             raise Fail(f"{label}: {len(hits)} differing VROOTKEY anchors at {hits}")
-    return blob[hits[0]:hits[0] + ANCHOR_LEN]
+    return hits[0], blob[hits[0]:hits[0] + ANCHOR_LEN]
 
 
 def find_headers(blob):
@@ -264,9 +269,14 @@ def main():
         print(f"FAIL input: {json_path} missing")
         return 2
     meta = json.load(open(json_path, encoding="utf-8"))
-    ud_sha = sha256_file(args.userdata, limit=meta["image_bytes"])
-    check("hash userdata-root.img (declared length)",
-          ud_sha == meta["image_sha256"], ud_sha[:16] + " / " + meta["image_sha256"][:16])
+    ud_size = os.path.getsize(args.userdata)
+    check("userdata size", ud_size == meta["image_bytes"],
+          f"{ud_size} vs manifest {meta['image_bytes']}")
+    ud_sha = sha256_file(args.userdata)
+    check("hash userdata-root.img (recomputed)",
+          ud_sha == meta["image_sha256"],
+          ud_sha[:16] + (" == " if ud_sha == meta["image_sha256"] else " != ")
+          + meta["image_sha256"][:16])
 
     # 2. boot ramdisk -> payload
     info_boot = parse_boot(args.boot)
@@ -301,20 +311,27 @@ def main():
             return 1
 
     # 3. anchors
-    payload_anchor = find_anchor(payload_blob, "payload")
+    payload_off, payload_anchor = find_anchor(payload_blob, "payload")
     payload_mod = int.from_bytes(payload_anchor[8:392], "big")
     payload_digest = hashlib.sha256(payload_anchor).digest()
     short = hashlib.sha256(payload_anchor[8:392]).hexdigest()[:16]
-    print(f"INFO anchor {short} from {anchor_source}")
+    print(f"INFO anchor {short} from {anchor_source} "
+          f"@0x{payload_off:x} (anchor bytes 0x{payload_off:x}..0x{payload_off + ANCHOR_LEN:x}, "
+          f"modulus 0x{payload_off + 8:x}..0x{payload_off + 392:x})")
 
     if os.path.isfile(kernel_path):
         kernel_blob = open(kernel_path, "rb").read()
-        kernel_anchor = find_anchor(kernel_blob, "kernel.macho")
+        kernel_off, kernel_anchor = find_anchor(kernel_blob, "kernel.macho")
+        kernel_short = hashlib.sha256(kernel_anchor[8:392]).hexdigest()[:16]
         same = kernel_anchor == payload_anchor
         check("anchor kernel == payload", same,
-              short if same else "kernel anchor differs from payload anchor")
+              f"kernel {kernel_short}@0x{kernel_off:x} vs boot {short}@0x{payload_off:x}")
         if not same:
-            print("FAIL the boot image carries two different trust roots")
+            print("FAIL the boot image carries two different trust roots: "
+                  f"kernel.macho {kernel_short} at 0x{kernel_off:x} "
+                  f"(modulus 0x{kernel_off + 8:x}..0x{kernel_off + 392:x}), "
+                  f"boot ramdisk {short} at 0x{payload_off:x} "
+                  f"(modulus 0x{payload_off + 8:x}..0x{payload_off + 392:x})")
             return 1
     else:
         check("anchor kernel == payload", True, "kernel.macho not present (skipped)")
