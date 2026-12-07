@@ -201,6 +201,17 @@ jobs:
           git -C UniXNU/drivers/GopFramebuffer diff --stat
           git -C UniXNU-sheng diff --stat
 
+      - name: Apply the video delivery patch
+        run: |
+          set -euo pipefail
+          # VtHost: return a pool surface this side cannot use, give a slot whose Dbuf failed a
+          # buffer of its own, treat a session cut short as no failure, drain only with CAPTURE
+          # streaming, and cap delivery at 30 fps (board.toml vt-max-fps=30).
+          P="$GITHUB_WORKSPACE/builder/.github/patches/vt-host-video.patch"
+          git -C UniXNU-sheng apply --check "$P"
+          git -C UniXNU-sheng apply "$P"
+          git -C UniXNU-sheng diff --stat
+
       - name: Apply the union capacity patch
         run: |
           set -euo pipefail
