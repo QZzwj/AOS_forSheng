@@ -201,6 +201,162 @@ jobs:
           git -C UniXNU/drivers/GopFramebuffer diff --stat
           git -C UniXNU-sheng diff --stat
 
+      - name: Apply the union capacity patch
+        run: |
+          set -euo pipefail
+          P="$RUNNER_TEMP/macos-union-capacity.patch"
+          # An XNU patch for bsd/vfs/kpi_vfs.c: it adds native_union_capacity() to vfs_getattr(),
+          # so "/" reports the Data volume's capacity instead of the SystemOS cryptex's 145 MB
+          # (PKInstallErrorDomain Code=107). It is landed as a file and listed in the series;
+          # patches.py applies it to the cloned XNU feed during the kernel build.
+          cat > "$RUNNER_TEMP/cap.b64" <<'B64'
+          VGhlIFN5c3RlbU9TIHVuaW9uIG9uICIvIiBpcyBvbmUgdm9sdW1lIHRvIG1hY09TLiBUaGUgb3du
+          ZXIgY2hhaW4gdW5pb24tbW91bnRzIHRoZSBTeXN0ZW1PUyB2b2x1bWUgb3ZlciB0aGUgcm9vdAp2
+          b2x1bWUsIHNvIGZpbGVzIHVuZGVyICIvIiBjb21lIGZyb20gdHdvIEFQRlMgdm9sdW1lcyBhbmQg
+          Z2V0ZnNzdGF0IGxpc3RzIHR3byBtb3VudHMgb24gIi8iOyBtYWNPUyBDb3JlU2VydmljZXMKKEZp
+          bGVJRFRyZWUpIGFib3J0cyBvbiB0d28gdm9sdW1lcyB3aXRoIG9uZSBkZXZpY2UgaWQgb3Igb24g
+          YSBkZXZpY2UgaWQgbm8gbW91bnQgbGlzdHMgKG1hY09TLURyb2lkVk0ncwp2aXJ0LXVuaW9uLXNp
+          bmdsZS1kZXYgYW5kIHZpcnQtdW5pb24taGlkZS1sb3dlciBtZWV0IHRoZSBzYW1lKS4gT24gWE5V
+          X1RBUkdFVF9PU19PU1ggdGhlIHJvb3Qgdm9sdW1lIHVuZGVyIHRoZSB1bmlvbiBpcwpyZXBvcnRl
+          ZCBhcyB0aGUgdW5pb24sIGFzIERyb2lkVk0ncyB2aXJ0X3VuaW9uX3RvcCBkb2VzOiBnZXRmc3N0
+          YXQgbGVhdmVzIHRoZSByb290IHZvbHVtZSBvdXQsIGFuZCBzdGF0LCBzdGF0ZnMgYW5kCmdldGF0
+          dHJsaXN0IGdpdmUgdGhlIFN5c3RlbU9TIHZvbHVtZSdzIGRldmljZSBpZCBhbmQgc3RhdGZzICh3
+          aXRoIE1OVF9VTklPTiwgd2hpY2ggbGliYydzIG9wZW5kaXIgbmVlZHMgdG8gbWVyZ2UgYW5kCmRl
+          ZHVwbGljYXRlIHRoZSB0d28gbGF5ZXJzOyByZXBvcnRlZCB0aGUgb3RoZXIgd2F5IHJvdW5kLCBy
+          ZWFkZGlyIGxpc3RlZCB0aGUgdXBwZXIgbGF5ZXIgb25seSwgbWFjT1MgcnVuMzMpLgoKT25lIHZv
+          bHVtZSBtZWFucyBvbmUgY2FwYWNpdHkgdG9vLiBPbiBhIHJlYWwgTWFjICIvIiBhbmQgL1N5c3Rl
+          bS9Wb2x1bWVzL0RhdGEgYXJlIHR3byB2b2x1bWVzIG9mIG9uZSBBUEZTIGNvbnRhaW5lciwKYW5k
+          IEFQRlMgcmVwb3J0cyB0aGUgY29udGFpbmVyJ3MgY2FwYWNpdHkgZm9yIGJvdGgsIHNvIHN0YXRm
+          cygiLyIpIGFuZCB0aGUgdm9sdW1lIGF0dHJpYnV0ZXMgb2YgIi8iIGFyZSB0aGUgd2hvbGUKZGlz
+          aydzICg0MSBHQiBmcmVlIG9uIGEgMTI4IEdCIE1hYykuIEhlcmUgdGhlIFN5c3RlbU9TIHZvbHVt
+          ZSBpcyBpdHMgb3duIDIuOSBHQiBjcnlwdGV4IGltYWdlIChkaXNrMCAtPiBkaXNrM3MxKSBhbmQK
+          dGhlIERhdGEgdm9sdW1lIHNpdHMgb24gdGhlIDIyNSBHQiBkaXNrIChkaXNrMSAtPiBkaXNrMnMx
+          KSwgc28gIi8iIHJlcG9ydGVkIHRoZSBjcnlwdGV4J3MgMTQ1IE1CCigzNTQxMiBibG9ja3MgeCA0
+          MDk2ID0gMTQ1MDQ3NTUyIGJ5dGVzLCBpbnN0YWxsLmxvZyAyMDI2LTEyLTA2IDE2OjMyOjIwKSBh
+          bmQgZXZlcnkgaW5zdGFsbGVyIHRoYXQgcmVzb2x2ZWQgaXRzCnRhcmdldCB2b2x1bWUgdG8gIi8i
+          IGZhaWxlZCB0aGUgc3BhY2UgcHJlZmxpZ2h0OiBQS0luc3RhbGxFcnJvckRvbWFpbiBDb2RlPTEw
+          NywgIm5vIHNwYWNlIG9uCkZpenpTZWVkVXBkYXRlMjZDNTAzNXIuYXJtNjRlU3lzdGVtQ3J5cHRl
+          eCwgMTkxLjkgTUIgbW9yZSBuZWVkZWQiIChOU1VSTFZvbHVtZVVSTEtleT1maWxlOi8vLykuIGlu
+          c3RhbGxlcig4KSBnaXZlbgovIGFzIHRoZSB0YXJnZXQgY29uZmlndXJlZCAiRGF0YSIgd2l0aCAy
+          MTguOCBHQiBmcmVlIGFuZCBzdWNjZWVkZWQsIHRoZSBHVUkncyBvd24gcmVzb2x1dGlvbiB3ZW50
+          IHRvICIvIi4KCnZmc19nZXRhdHRyKCkgaXMgdGhlIG9uZSBmdW5uZWwgZXZlcnkgY2FwYWNpdHkg
+          cmVhZGVyIGdvZXMgdGhyb3VnaDogdmZzX3VwZGF0ZV92ZnNzdGF0KCkgKHN0YXRmcywgZnN0YXRm
+          cywgc3RhdGZzNjQsCmZzdGF0ZnM2NCwgYm90aCBnZXRmc3N0YXQgY2FsbGJhY2tzLCB0aGUgc3lz
+          Y3RsIFZGU19DVExfU1RBVEZTIHBhdGhzIGFuZCB0aGUgTU5UX05PV0FJVCBjYWNoZSBhbGwgcmVh
+          ZAptcC0+bW50X3Zmc3N0YXQsIHdoaWNoIHZmc191cGRhdGVfdmZzc3RhdCBmaWxscyBmcm9tIHZm
+          c19nZXRhdHRyKSBhbmQgZ2V0dm9sYXR0cmxpc3QoKSAoQVRUUl9WT0xfU0laRSwgU1BBQ0VGUkVF
+          LApTUEFDRUFWQUlMLCBTUEFDRVVTRUQsIE1JTkFMTE9DQVRJT04sIEFMTE9DQVRJT05DTFVNUCwg
+          SU9CTE9DS1NJWkUsIE9CSkNPVU5ULCBGSUxFQ09VTlQsIERJUkNPVU5ULCBNQVhPQkpDT1VOVCwK
+          UVVPVEFfU0laRSwgUkVTRVJWRURfU0laRSkuIEZvciB0aGUgdW5pb24gdG9wIGl0IGFuc3dlcnMg
+          d2l0aCB0aGUgRGF0YSB2b2x1bWUncyBudW1iZXJzLCB3aGljaCBpcyB3aGF0IHRoZSBzYW1lIGNh
+          bGwKcmV0dXJucyBvbiBhIHJlYWwgTWFjLiBObyBjYWxsZXIgb2YgdmZzX2dldGF0dHIoKSBob2xk
+          cyB0aGUgbW91bnQgbGlzdCBsb2NrLCBzbyB0aGUgRGF0YSBtb3VudCBpcyBsb29rZWQgdXAgYnkg
+          bmFtZQp1bmRlciBtb3VudF9saXN0X2xvY2soKSBhbmQgcmVmZXJlbmNlZCB3aXRoIG1vdW50X2l0
+          ZXJyZWYoKSBiZWZvcmUgdGhlIGNvcHkuCgpUaGUgYm9vdCBhcmd1bWVudCB1bmlvbi1jYXBhY2l0
+          eT0wIGxlYXZlcyB0aGUgU3lzdGVtT1Mgdm9sdW1lJ3Mgb3duIGNhcGFjaXR5IGluIHBsYWNlLgpk
+          aWZmIC0tZ2l0IGEvYnNkL3Zmcy9rcGlfdmZzLmMgYi9ic2QvdmZzL2twaV92ZnMuYwppbmRleCBi
+          NGE1ODMyLi4wZGIzNTQ4IDEwMDY0NAotLS0gYS9ic2QvdmZzL2twaV92ZnMuYworKysgYi9ic2Qv
+          dmZzL2twaV92ZnMuYwpAQCAtMTE1LDYgKzExNSw3IEBACiAKICNpbmNsdWRlIDxsaWJrZXJuL09T
+          Qnl0ZU9yZGVyLmg+CiAKKyNpbmNsdWRlIDxwZXhwZXJ0L3BleHBlcnQuaD4KICNpbmNsdWRlIDxt
+          aXNjZnMvc3BlY2ZzL3NwZWNkZXYuaD4KIAogI2luY2x1ZGUgPG1hY2gvbWFjaF90eXBlcy5oPgpA
+          QCAtNzQ3LDYgKzc0OCw5MSBAQCB2ZnNfc3RhdGZzKG1vdW50X3QgbXApCiAJcmV0dXJuICZtcC0+
+          bW50X3Zmc3N0YXQ7CiB9CiAKKyNpZiBYTlVfVEFSR0VUX09TX09TWAorLyogVGhlIGNhcGFjaXR5
+          IGZpZWxkcyBhIHZvbHVtZSBhbnN3ZXJzIHdpdGg7IG9ubHkgdGhlc2UgYXJlIHRha2VuIGZyb20g
+          dGhlIERhdGEgdm9sdW1lLiAqLworI2RlZmluZSBOQVRJVkVfVU5JT05fQ0FQQUNJVFlfRklFTERT
+          ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgXAorCShWRlNB
+          VFRSX2ZfYnNpemUgfCBWRlNBVFRSX2ZfaW9zaXplIHwgVkZTQVRUUl9mX2Jsb2NrcyB8IFZGU0FU
+          VFJfZl9iZnJlZSB8ICAgXAorCSBWRlNBVFRSX2ZfYmF2YWlsIHwgVkZTQVRUUl9mX2J1c2VkIHwg
+          VkZTQVRUUl9mX2ZpbGVzIHwgVkZTQVRUUl9mX2ZmcmVlIHwgICAgXAorCSBWRlNBVFRSX2Zfb2Jq
+          Y291bnQgfCBWRlNBVFRSX2ZfZmlsZWNvdW50IHwgVkZTQVRUUl9mX2RpcmNvdW50IHwgICAgICAg
+          ICAgICAgXAorCSBWRlNBVFRSX2ZfbWF4b2JqY291bnQgfCBWRlNBVFRSX2ZfcXVvdGEgfCBWRlNB
+          VFRSX2ZfcmVzZXJ2ZWQpCisKKy8qCisgKiBUaGUgY2FwYWNpdHkgb2YgIi8iIGlzIHRoZSBEYXRh
+          IHZvbHVtZSdzLiBPbiBhIHJlYWwgTWFjICIvIiBhbmQgL1N5c3RlbS9Wb2x1bWVzL0RhdGEgYXJl
+          IHR3byB2b2x1bWVzIG9mIG9uZSBBUEZTCisgKiBjb250YWluZXIgYW5kIEFQRlMgcmVwb3J0cyB0
+          aGUgY29udGFpbmVyJ3MgY2FwYWNpdHkgZm9yIGJvdGgsIHNvIHN0YXRmcygiLyIpIGlzIHRoZSB3
+          aG9sZSBkaXNrLiBIZXJlIHRoZSBTeXN0ZW1PUworICogdm9sdW1lIGlzIGEgMi45IEdCIGNyeXB0
+          ZXggaW1hZ2Ugb2YgaXRzIG93biBhbmQgRGF0YSBpcyBvbiB0aGUgMjI1IEdCIGRpc2ssIHNvICIv
+          IiByZXBvcnRlZCB0aGUgY3J5cHRleCdzIDE0NSBNQgorICogYW5kIGV2ZXJ5IGluc3RhbGxlciB3
+          aG9zZSB0YXJnZXQgcmVzb2x2ZWQgdG8gIi8iIGZhaWxlZCBpdHMgc3BhY2UgcHJlZmxpZ2h0IChQ
+          S0luc3RhbGxFcnJvckRvbWFpbiBDb2RlPTEwNywKKyAqIGluc3RhbGwubG9nIDIwMjYtMTItMDYg
+          MTY6MzI6MjApLiBUaGUgdW5pb24gdG9wIGFuc3dlcnMgd2l0aCBEYXRhJ3MgbnVtYmVycywgd2hp
+          Y2ggaXMgd2hhdCBhIHJlYWwgTWFjIHJldHVybnMuCisgKi8KK3N0YXRpYyB2b2lkCituYXRpdmVf
+          dW5pb25fY2FwYWNpdHkobW91bnRfdCBtcCwgc3RydWN0IHZmc19hdHRyICp2ZmEsIHZmc19jb250
+          ZXh0X3QgY3R4KQoreworCXN0YXRpYyBjb25zdCBjaGFyIGRhdGFfcGF0aFtdID0gIi9TeXN0ZW0v
+          Vm9sdW1lcy9EYXRhIjsKKwlzdGF0aWMgaW50IGVuYWJsZWQgPSAtMTsKKwl1aW50MzJfdCBib290
+          X2FyZyA9IDE7CisJbW91bnRfdCBkYXRhOworCXN0cnVjdCB2ZnNfYXR0ciBkYTsKKwlpbnQgZXJy
+          b3I7CisKKwkvKiBQYXJzZWQgb25jZTogdW5pb24tY2FwYWNpdHk9MCBsZWF2ZXMgdGhlIFN5c3Rl
+          bU9TIHZvbHVtZSdzIG93biBjYXBhY2l0eSBpbiBwbGFjZS4gKi8KKwlpZiAoZW5hYmxlZCA8IDAp
+          IHsKKwkJaWYgKCFQRV9wYXJzZV9ib290X2FyZ24oInVuaW9uLWNhcGFjaXR5IiwgJmJvb3RfYXJn
+          LCBzaXplb2YoYm9vdF9hcmcpKSkgeworCQkJYm9vdF9hcmcgPSAxOworCQl9CisJCWVuYWJsZWQg
+          PSBib290X2FyZyAhPSAwOworCX0KKwlpZiAoIWVuYWJsZWQpIHsKKwkJcmV0dXJuOworCX0KKwor
+          CS8qIE9ubHkgdGhlIHVuaW9uIHRvcDogdGhlIERhdGEgdm9sdW1lIGFuZCBldmVyeSBvdGhlciBt
+          b3VudCBrZWVwIHRoZWlyIG93biBudW1iZXJzLiAqLworCWlmIChtcCA9PSBOVUxMIHx8IHJvb3R2
+          bm9kZSA9PSBOVUxMVlAgfHwgcm9vdHZub2RlLT52X21vdW50ICE9IG1wIHx8ICEobXAtPm1udF9m
+          bGFnICYgTU5UX1VOSU9OKSB8fAorCSAgICBtcC0+bW50X3Zub2RlY292ZXJlZCA9PSBOVUxMVlAp
+          IHsKKwkJcmV0dXJuOworCX0KKworCS8qIE5vdGhpbmcgdG8gc3RhbmQgaW4gZm9yLiAqLworCWlm
+          ICgodmZhLT5mX2FjdGl2ZSAmIE5BVElWRV9VTklPTl9DQVBBQ0lUWV9GSUVMRFMpID09IDApIHsK
+          KwkJcmV0dXJuOworCX0KKworCWRhdGEgPSB2ZnNfZ2V0dmZzX2J5X21udG9ubmFtZSgoY2hhciAq
+          KWRhdGFfcGF0aCk7ICAgLyogaXRlcnJlZidkICovCisJaWYgKGRhdGEgPT0gTlVMTCkgeworCQly
+          ZXR1cm47CisJfQorCisJLyogQXNrIERhdGEgZm9yIGV4YWN0bHkgd2hhdCB0aGUgY2FsbGVyIGFz
+          a2VkIGZvciwgc28gb25seSBmaWVsZHMgaXQgc3VwcG9ydHMgY29tZSBiYWNrLiAqLworCVZGU0FU
+          VFJfSU5JVCgmZGEpOworCWRhLmZfYWN0aXZlID0gdmZhLT5mX2FjdGl2ZSAmIE5BVElWRV9VTklP
+          Tl9DQVBBQ0lUWV9GSUVMRFM7CisJaWYgKChlcnJvciA9IFZGU19HRVRBVFRSKGRhdGEsICZkYSwg
+          Y3R4KSkgIT0gMCkgeworCQltb3VudF9pdGVyZHJvcChkYXRhKTsKKwkJcmV0dXJuOworCX0KKwor
+          I2RlZmluZSBOQVRJVkVfVU5JT05fQ0FQQUNJVFkoZikgICAgICAgICAgICAgICAgICAgICAgICAg
+          ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgXAorCWlmIChWRlNBVFRSX0lTX0FD
+          VElWRSh2ZmEsIGYpICYmIFZGU0FUVFJfSVNfU1VQUE9SVEVEKCZkYSwgZikpIHsgICAgICAgICAg
+          ICAgICAgICAgICAgICBcCisJCXZmYS0+ZiA9IGRhLmY7ICAgICAgICAgICAgICAgICAgICAgICAg
+          ICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgXAorCQlWRlNBVFRSX1NF
+          VF9TVVBQT1JURUQodmZhLCBmKTsgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg
+          ICAgICAgICAgICAgIFwKKwl9CisJTkFUSVZFX1VOSU9OX0NBUEFDSVRZKGZfYnNpemUpCisJTkFU
+          SVZFX1VOSU9OX0NBUEFDSVRZKGZfaW9zaXplKQorCU5BVElWRV9VTklPTl9DQVBBQ0lUWShmX2Js
+          b2NrcykKKwlOQVRJVkVfVU5JT05fQ0FQQUNJVFkoZl9iZnJlZSkKKwlOQVRJVkVfVU5JT05fQ0FQ
+          QUNJVFkoZl9iYXZhaWwpCisJTkFUSVZFX1VOSU9OX0NBUEFDSVRZKGZfYnVzZWQpCisJTkFUSVZF
+          X1VOSU9OX0NBUEFDSVRZKGZfZmlsZXMpCisJTkFUSVZFX1VOSU9OX0NBUEFDSVRZKGZfZmZyZWUp
+          CisJTkFUSVZFX1VOSU9OX0NBUEFDSVRZKGZfb2JqY291bnQpCisJTkFUSVZFX1VOSU9OX0NBUEFD
+          SVRZKGZfZmlsZWNvdW50KQorCU5BVElWRV9VTklPTl9DQVBBQ0lUWShmX2RpcmNvdW50KQorCU5B
+          VElWRV9VTklPTl9DQVBBQ0lUWShmX21heG9iamNvdW50KQorCU5BVElWRV9VTklPTl9DQVBBQ0lU
+          WShmX3F1b3RhKQorCU5BVElWRV9VTklPTl9DQVBBQ0lUWShmX3Jlc2VydmVkKQorI3VuZGVmIE5B
+          VElWRV9VTklPTl9DQVBBQ0lUWQorCisJbW91bnRfaXRlcmRyb3AoZGF0YSk7Cit9CisjZW5kaWYg
+          LyogWE5VX1RBUkdFVF9PU19PU1ggKi8KKwogaW50CiB2ZnNfZ2V0YXR0cihtb3VudF90IG1wLCBz
+          dHJ1Y3QgdmZzX2F0dHIgKnZmYSwgdmZzX2NvbnRleHRfdCBjdHgpCiB7CkBAIC03NTYsNiArODQy
+          LDExIEBAIHZmc19nZXRhdHRyKG1vdW50X3QgbXAsIHN0cnVjdCB2ZnNfYXR0ciAqdmZhLCB2ZnNf
+          Y29udGV4dF90IGN0eCkKIAkJcmV0dXJuIGVycm9yOwogCX0KIAorI2lmIFhOVV9UQVJHRVRfT1Nf
+          T1NYCisJLyogVGhlIGNhcGFjaXR5IG9mIHRoZSB1bmlvbiBhdCAiLyIgaXMgdGhlIERhdGEgdm9s
+          dW1lJ3MgKG5hdGl2ZV91bmlvbl9jYXBhY2l0eSkuICovCisJbmF0aXZlX3VuaW9uX2NhcGFjaXR5
+          KG1wLCB2ZmEsIGN0eCk7CisjZW5kaWYgLyogWE5VX1RBUkdFVF9PU19PU1ggKi8KKwogCS8qCiAJ
+          ICogSWYgd2UgaGF2ZSBhIGZpbGVzeXN0ZW0gY3JlYXRlIHRpbWUsIHVzZSBpdCB0byBkZWZhdWx0
+          IHNvbWUgb3RoZXJzLgogCSAqLwo=
+          B64
+          base64 -D < "$RUNNER_TEMP/cap.b64" > "$P"
+          want=51cd614461d265eed7156b267ed29bcc8092173f6e652307361ebe343592d4e5
+          got=$(shasum -a 256 "$P" | awk '{print $1}')
+          [ "$got" = "$want" ] || { echo "::error::patch sha256 $got, expected $want"; exit 1; }
+          # The patch is an XNU patch, so it is NOT applied here: bsd/vfs/kpi_vfs.c is not in the
+          # UniXNU repository. scripts/unixnu/patches.py clones the XNU feed into .cache/xnu-work
+          # and applies every patch the series lists, in order, before the kernel build. All this
+          # step does is land the file and list it in the series.
+          DEST=UniXNU/profiles/os/macos-27.3-26C5035r/patches/xnu-12377/macos-union-capacity.patch
+          cp "$P" "$DEST"
+          # The series must list it right after macos-union-one-volume.patch, or the kernel step never applies it.
+          # Bytes in, bytes out: a text write would rewrite the whole file's line endings, and
+          # git apply matches the patch context byte for byte.
+          python3 - <<'PY2'
+          from pathlib import Path
+          path = Path('UniXNU/profiles/os/macos-27.3-26C5035r/patches/xnu/series')
+          data = path.read_bytes()
+          before = b'../xnu-12377/macos-union-one-volume.patch\n'
+          after = before + b'../xnu-12377/macos-union-capacity.patch\n'
+          if data.count(before) != 1:
+              raise SystemExit(str(path) + ': expected one macos-union-one-volume.patch line, found ' + str(data.count(before)))
+          if b'../xnu-12377/macos-union-capacity.patch' in data:
+              raise SystemExit(str(path) + ': the series already lists macos-union-capacity.patch')
+          path.write_bytes(data.replace(before, after))
+          print(str(path) + ': macos-union-capacity.patch inserted after macos-union-one-volume.patch')
+          PY2
+          shasum -a 256 "$DEST"
+          grep -n 'macos-union' UniXNU/profiles/os/macos-27.3-26C5035r/patches/xnu/series
+
       # SEC stamps the PMIC SDAM reboot-reason cell with "bootloader" (2) on every entry, so any
       # later reset - a plain macOS restart included - comes back up in fastboot instead of UEFI.
       # Keep the watchdog and the read-back check, but leave the cell at the normal-boot reason.
