@@ -40,6 +40,10 @@ on:
         description: Also build userdata-root.img (about 16.4 GiB); requires the full root policies
         type: boolean
         default: true
+      apply_scanout_patch:
+        description: Apply the layered scanout patch (gop-scanout-layer + -device); false builds the 468-style single-layer scanout
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -60,6 +64,7 @@ env:
   # out/<board>/<resolved profile>/<defconfig without _defconfig>
   WORK: UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos
   BUILD_USERDATA: ${{ inputs.build_userdata }}
+  APPLY_SCANOUT_PATCH: ${{ inputs.apply_scanout_patch }}
   UNIXNU_IPSW_JOBS: "16"
   UNIXNU_UNIQUE_CHIP_ID: ${{ inputs.unique_chip_id }}
   UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
@@ -180,6 +185,7 @@ jobs:
           persist-credentials: false
 
       - name: Apply the layered scanout patch
+        if: ${{ inputs.apply_scanout_patch }}
         run: |
           set -euo pipefail
           git -C UniXNU/drivers/GopFramebuffer apply --check "$GITHUB_WORKSPACE/builder/.github/patches/gop-scanout-layer.patch"
@@ -683,6 +689,7 @@ jobs:
               'configuration': manifest.get('configuration'),
               'device': manifest.get('device'),
               'unique_chip_id': os.environ.get('UNIXNU_UNIQUE_CHIP_ID'),
+              'apply_scanout_patch': os.environ.get('APPLY_SCANOUT_PATCH'),
               'kernel_command_line_bytes': manifest.get('kernel_command_line_bytes'),
               'device_verified': False,
               'booted': False,
