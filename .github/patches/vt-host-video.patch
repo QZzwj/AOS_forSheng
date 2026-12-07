@@ -1,0 +1,252 @@
+diff --git a/board.toml b/board.toml
+index 60a5c61..2db382a 100644
+--- a/board.toml
++++ b/board.toml
+@@ -241,7 +241,7 @@ ramdisk_max_bytes = 199229440
+ # so for the first seconds of use on macOS). thermal=1 logs the SoC temperatures beside the firmware's frequency limit, and thermal-level=1 gives
+ # macOS its thermal pressure level from them (the service thermalmonitord reads). board-clock=7 runs the calendar from the
+ # PMIC counter plus the offset stored in the PMIC, and stores it when the system sets the time.
+-"kernel_args" = ["debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0", "native-source-storage=1", "native-ufs-root=1", "offline-mobile-graphics-load=1", "offline-mobile-graphics-client=1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-unit-scale=2", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-phase=4", "offline-key-events=1", "aks=1", "offline-hid-input=1", "offline-hid-home=1", "touch=4", "touch-hid=1", "buttons=1", "keyboard=1", "log=1", "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1", "data-persist=2", "backlight=1", "cpufreq=4", "dpu-scanout=2", "no-lc=1", "vsync=120", "vsync-fixed=1", "usb=1", "adsp=2", "audio=12", "wifi=5", "apfs-boot-shim=1", "ethernet=1", "bluetooth=1", "fb-half=2", "gpu-power=9", "gpu-metal=1", "fb-gpu=1", "fb-bgra=1", "gpu-dcvs=1", "gpu-addon=1", "timebase-hz=24000000", "ca-triple-buffer=1", "ca-free-wakeup=1", "uefi-watchdog=1", "ci-mps=0"]
++"kernel_args" = ["debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0", "native-source-storage=1", "native-ufs-root=1", "offline-mobile-graphics-load=1", "offline-mobile-graphics-client=1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-unit-scale=2", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-phase=4", "offline-key-events=1", "aks=1", "offline-hid-input=1", "offline-hid-home=1", "touch=4", "touch-hid=1", "buttons=1", "keyboard=1", "log=1", "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1", "data-persist=2", "backlight=1", "cpufreq=4", "dpu-scanout=2", "no-lc=1", "vsync=120", "vsync-fixed=1", "usb=1", "adsp=2", "audio=12", "wifi=5", "apfs-boot-shim=1", "ethernet=1", "bluetooth=1", "fb-half=2", "gpu-power=9", "gpu-metal=1", "fb-gpu=1", "fb-bgra=1", "gpu-dcvs=1", "gpu-addon=1", "timebase-hz=24000000", "ca-triple-buffer=1", "ca-free-wakeup=1", "uefi-watchdog=1", "ci-mps=0", "vt-max-fps=30"]
+ 
+ # WindowServer presents 8-bit BGRA, which the display pipes scan out directly, instead of half float converted by the GPU each frame:
+ # QuartzCore's IOMFBDisplay::framebuffer_pixel_format (26C5035r, dyld_shared_cache_arm64e.03 file offset 0x5de1134) keeps 'RGhA' on
+diff --git a/drivers/QcomIris/kernel/VtHost.cpp b/drivers/QcomIris/kernel/VtHost.cpp
+index e9ee485..2d906fb 100644
+--- a/drivers/QcomIris/kernel/VtHost.cpp
++++ b/drivers/QcomIris/kernel/VtHost.cpp
+@@ -59,6 +59,11 @@ int proc_selfpid(void);
+ ipc_space_t get_task_ipcspace(task_t task);
+ kern_return_t mach_port_deallocate(ipc_space_t space, mach_port_name_t name);
+ 
++// <libkern/libkern.h> declares vsnprintf, and IOKit/system.h leaves that header out of the kernel-private translation units
++// (the same ones that get thread_terminate out of <kern/thread.h>, which is where IOLib.cpp's own IOExitThread calls it): a
++// driver built with the IOKit flags has to declare it itself.  It lives in bsd/kern/subr_prf.c, so the linkage has to be C.
++extern int vsnprintf(char *, size_t, const char *, va_list) __printflike(3, 0);
++
+ // For the boot log: sessions made, frames given, frames emitted, errors; the last error's stage and value.
+ volatile uint32_t vt_host_sessions, vt_host_frames_in, vt_host_frames_out, vt_host_errors;
+ volatile uint32_t vt_host_frames_dropped;   // handed over as dropped (frame thinning), no pixels
+@@ -86,11 +91,17 @@ void trace(const char *format, ...) {
+ // system log does not hold kernel messages of this kind.
+ #define IOLog(...) (trace(__VA_ARGS__), IOLog(__VA_ARGS__))
+ 
++// A failure: counted, the last one exported, and logged the first FailedLoggedPerStage times for each stage. One budget for the
++// whole driver (40 lines) hid everything after the first session's: once stage 30 had been logged 40 times, every later failure of
++// every later session was invisible (12-06 18:28 onwards).
++constexpr unsigned FailedLoggedPerStage = 8;
+ void failed(uint32_t stage, int32_t value) {
++    static uint32_t logged[128] = {};
+     vt_host_errors = vt_host_errors + 1;
+     vt_host_error_stage = stage;
+     vt_host_error_value = value;
+-    if (vt_host_errors < 40) IOLog("vt: stage %u failed: %d\n", stage, value);
++    if (stage < 128 && __atomic_fetch_add(&logged[stage], 1, __ATOMIC_RELAXED) < FailedLoggedPerStage)
++        IOLog("vt: stage %u failed: %d\n", stage, value);
+ }
+ 
+ // The board offers no encoder device (IrisMedia.h has the decoder alone): the encoder's half is compiled out, which keeps its code
+@@ -453,9 +464,17 @@ struct Session {
+     uint64_t nextHostRequest = 100;
+     uint64_t awaitedRequest = 0;
+     bool replied = false;
++    // hostRequest came back without an answer because the session was stopped or evicted meanwhile (not its two seconds running
++    // out): not a failure, and the guest's answer, when it comes, is nobody's -- vt_host_message gives a pool surface it carries
++    // back to the guest's pool.
++    bool requestCut = false;
+     int32_t replyError = 0;
+     uint8_t replyUuid[16] = {};
+     bool replyHasSurface = false;
++    // The guest named a pool surface in its answer (",uui"), whether or not this side could look it up. One it could not use goes
++    // back to the pool (Dfub): taken with Dbuf and never handed over, it would be lost, and the pool ran dry (12-06: stage 41
++    // kIOReturnNotPermitted, stage 40 planes 0, then no CAPTURE buffer for the device and the player giving up).
++    bool replyHasUuid = false;
+     SurfaceView replySurface;
+ };
+ 
+@@ -698,23 +717,41 @@ void replyStatus(Client *c, const Header &h, int32_t error) {
+     sendToGuest(c, w, buffer);
+ }
+ 
+-// A request of the host's (Dbuf, Demt) and the guest's reply to it (up to two seconds).
++// A request of the host's (Dbuf, Demt) and the guest's reply to it (up to two seconds). True: answered. False: not sent, or cut
++// short (s->requestCut: the session was stopped or evicted while it waited -- not a failure), or its two seconds ran out.
+ bool hostRequest(Session *s, Writer &w, const uint8_t *buffer, uint64_t request) {
+     IOLockLock(s->lock);
+     s->awaitedRequest = request;
+     s->replied = false;
++    // Every field of the answer belongs to this request: a stale replyError made takeSurface report the last exchange's error
++    // for a request nobody ever answered.
++    s->replyError = 0;
+     s->replyHasSurface = false;
++    s->replyHasUuid = false;
++    s->requestCut = false;
+     IOLockUnlock(s->lock);
+-    if (!sendToGuest(s->client, w, buffer)) return false;
++    if (!sendToGuest(s->client, w, buffer)) {
++        // Never sent, so no answer will come: nothing may stay awaited for it (a later reply with this number would be taken
++        // for the answer to a request the guest never saw).
++        IOLockLock(s->lock);
++        s->awaitedRequest = 0;
++        IOLockUnlock(s->lock);
++        return false;
++    }
+     IOLockLock(s->lock);
+     AbsoluteTime deadline;
+     clock_interval_to_deadline(2000, kMillisecondScale, &deadline);
+     while (!s->replied && !s->stopping && !s->evict)
+         if (IOLockSleepDeadline(s->lock, &s->replied, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) break;
+     const bool replied = s->replied;
++    // Not answered because the session is going away: the caller asked for nothing more, and the guest's answer, when it comes,
++    // finds nothing awaiting it (vt_host_message gives a pool surface back).
++    s->requestCut = !replied && (s->stopping || s->evict);
+     s->awaitedRequest = 0;
+     IOLockUnlock(s->lock);
+-    if (!replied) failed(30, int32_t(request));
++    // Only a request nobody cut short and nobody answered is a failure: the guest lost a Dbuf (12-06: stage 30 on every
++    // session the player abandoned, which is what it does when a frame never arrives -- not the cause).
++    if (!replied && !s->requestCut) failed(30, int32_t(request));
+     return replied;
+ }
+ 
+@@ -739,9 +776,15 @@ bool directLayout() { return directMode() != 0; }
+ bool surfaceFits(const Session *s, const SurfaceView &v, uint64_t length) {
+     const bool format = s->captureP010 ? v.format == cc("x420") || v.format == cc("xf20")
+                                        : v.format == 875704438 || v.format == 875704422;   // 420v, 420f
++    // v.size is the surface's own size, not a page count, and the device's buffer is page rounded: 12-06 08:40:41, an 896x480
++    // 420v pool surface of 651008 bytes (its planes end at 649216) was wired 4096 + 647168 = 651264 -- 256 bytes past v.size,
++    // and the same 159 pages. The descriptor wires whole pages, so the page ranges are what has to fit. (The 2048 bytes the
++    // device's buffer has past the picture are never written: it stops at 4096 + 896*480*3/2 = 649216.)
++    const uint64_t wiredEnd = (v.base + v.plane[0].offset + length + 4095) & ~uint64_t(4095);
++    const uint64_t surfaceEnd = (v.base + v.size + 4095) & ~uint64_t(4095);
+     return format && v.planes == 2 && v.plane[0].bytesPerRow == s->captureStride && v.plane[1].bytesPerRow == s->captureStride &&
+-           v.plane[1].offset == v.plane[0].offset + uint64_t(s->captureStride) * s->captureHeight &&
+-           v.plane[0].offset + length <= v.size && !((v.base + v.plane[0].offset) & 4095) && !(length & 4095);
++           v.plane[1].offset == v.plane[0].offset + uint64_t(s->captureStride) * s->captureHeight && wiredEnd <= surfaceEnd &&
++           !((v.base + v.plane[0].offset) & 4095) && !(length & 4095);
+ }
+ 
+ // Dfub: the guest's pending pixel buffers `uuids` (taken with Dbuf, never handed over) back to its pool.
+@@ -763,7 +806,17 @@ bool takeSurface(Session *s, unsigned index) {
+     Writer w(message, sizeof message);
+     w.header(cc("Dbuf"), FlagHostRequest, s->uuid, request);
+     w.s64(cc(",frm"), 0);   // the guest answers from the pool whatever the frame (VTDecoderSessionCreatePixelBufferWithOptions)
+-    if (!hostRequest(s, w, message, request) || s->replyError || !s->replyHasSurface) { failed(80, s->replyError); return false; }
++    const bool answered = hostRequest(s, w, message, request);
++    if (!answered || s->replyError || !s->replyHasSurface) {
++        // The guest named a pool surface it is not using: back to its pool (Dfub), or it is lost -- taken with Dbuf and never
++        // handed over, the pool ran dry (12-06: stage 41 kIOReturnNotPermitted, stage 40 planes 0, then no CAPTURE buffer for
++        // the device and the player giving up after 0.76-13 s).
++        if (s->replyHasUuid) forgetSurfaces(s, &s->replyUuid, 1);
++        // Not a failure when the session was stopped or evicted while it waited (hostRequest's requestCut); a request nobody
++        // answered and nobody cut short was already stage 30, with replyError 0 here (hostRequest clears it).
++        if (!s->requestCut) failed(80, s->replyError);
++        return false;
++    }
+     const SurfaceView view = s->replySurface;
+     uint8_t uuid[16];
+     memcpy(uuid, s->replyUuid, 16);
+@@ -957,7 +1010,7 @@ bool emitFrame(Session *s, unsigned index, int64_t frame, uint32_t bytesused) {
+         }
+         s->lastShownUs = pts;
+     }
+-    if (s->direct) {
++    if (s->direct && buffer.memory) {
+         // Decoded in place: the surface goes as it is, once no line the guest's caches hold of it (prefetched while the device
+         // wrote) can stand in for what the device put there.
+         if (buffer.memory) buffer.memory->performOperation(kIOMemoryIncoherentIOFlush, 0, buffer.length);
+@@ -986,7 +1039,10 @@ bool emitFrame(Session *s, unsigned index, int64_t frame, uint32_t bytesused) {
+     w.s64(cc(",frm"), frame);
+     const bool replied = hostRequest(s, w, message, request);
+     if (!replied || s->replyError || !s->replyHasSurface) {
+-        failed(31, s->replyError);
++        // The guest named a pool surface this side could not look up: back to its pool (Dfub), or it is lost (12-06). An answer
++        // that never came is nobody's: its surface goes back when it arrives (vt_host_message).
++        if (s->replyHasUuid) forgetSurfaces(s, &s->replyUuid, 1);
++        if (!s->requestCut) failed(31, s->replyError);
+         if (!replied) {
+             uint64_t pause;
+             nanoseconds_to_absolutetime(uint64_t(DbufPauseMs) * 1000000, &pause);
+@@ -1305,8 +1361,12 @@ int decoderCommand(Session *s, uint32_t command) {
+ 
+ void answerFinish(Session *s) {
+     if (!s->finishWanted) return;
+-    // Every given frame fed and some still inside the codec: drain it (once per dfin).
+-    if (s->pendingFrames && !s->draining && s->inputHead == s->inputTail && mach_absolute_time() < s->finishDeadline) {
++    // Every given frame fed and some still inside the codec: drain it (once per dfin). Only with CAPTURE streaming: a session
++    // restarted for one frame (resync, its previous one idle closed) has OUTPUT on and nothing decoded yet, and the device
++    // answers DecCmdStop with EINVAL (IrisMedia: nothing decoded yet) -- the dfin then waited its full FinishMs and every clip
++    // the player started that way lost its first frames (12-06: stage 55 failed: 22).
++    if (s->pendingFrames && !s->draining && s->captureStreaming && s->inputHead == s->inputTail &&
++        mach_absolute_time() < s->finishDeadline) {
+         s->draining = true;
+         IOLockUnlock(s->lock);
+         const int r = decoderCommand(s, DecCmdStop);
+@@ -1516,7 +1576,17 @@ void workerMain(void *argument, wait_result_t) {
+                 // Every slot without a surface (this one, or one an earlier Dbuf failed for) takes one and goes back.
+                 for (unsigned i = 0; i < s->captureCount; ++i) {
+                     if (s->capture[i].queued) continue;
+-                    if (!s->capture[i].memory && !takeSurface(s, i)) { failed(82, int32_t(i)); continue; }
++                    Mapped &m = s->capture[i];
++                    if (!m.memory && !m.buffer) {
++                        // A slot the guest's pool cannot answer gets a buffer of its own and copies the frame out (emitFrame's
++                        // copy path), the same length the device asked for. Left empty, the device ran out of CAPTURE buffers
++                        // and stopped decoding -- which is what ended every clip (12-06: stage 82, then the player giving up).
++                        if (!takeSurface(s, i)) {
++                            // The session is going away (stopped or evicted while the Dbuf waited): nothing to give it.
++                            if (s->requestCut) continue;
++                            if (!mapBuffer(s, TypeCaptureMplane, i, m)) { failed(82, int32_t(i)); continue; }
++                        }
++                    }
+                     requeueCapture(s, i);
+                 }
+             }
+@@ -2162,6 +2232,9 @@ void teardown(Session *s) {
+     s->sentDemtCount = 0;
+     s->idleClosed = s->finished = s->evict = s->resync = false;
+     s->evictDrainUntil = 0;
++    // emitFrame's Dbuf pause belongs to the session that set it: left, the first frame of the next session (startSession
++    // tears a session down and starts again on the same Session, often within the 500 ms) was handed over dropped.
++    s->dbufPauseUntil = 0;
+     s->idleDrained = false;
+     s->statIn = s->statOut = s->statDropped = 0;
+     s->lastOutAt = 0;
+@@ -2819,7 +2892,11 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
+         Param uuid;
+         SurfaceView view;
+         bool surface = false;
+-        if (h.type == cc("Dbuf") && !error && surfaceCount && param(m, n, cc(",uui"), uuid) && uuid.size >= 16) {
++        // Whether the guest named a pool surface in its answer: it is the guest's, and one this side does not take goes back to
++        // its pool (Dfub) -- taken with Dbuf and never handed over it would be lost, and the pool ran dry (12-06: stage 41
++        // kIOReturnNotPermitted, stage 40 planes 0, then no CAPTURE buffer for the device and the player giving up).
++        const bool named = h.type == cc("Dbuf") && !error && param(m, n, cc(",uui"), uuid) && uuid.size >= 16;
++        if (named && surfaceCount) {
+             IOLockLock(s->surfaceLock);
+             for (unsigned i = 0; i < s->knownCount && !surface; ++i)
+                 if (s->known[i].id == surfaces[0]) { view = s->known[i].view; surface = true; }
+@@ -2837,15 +2914,23 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
+             IOLockUnlock(s->surfaceLock);
+             if (!surface) failed(42, int32_t(surfaces[0]));
+         }
++        uint8_t namedUuid[1][16];
++        if (named) memcpy(namedUuid[0], uuid.value, 16);
+         IOLockLock(s->lock);
+-        if (s->awaitedRequest == h.request) {
++        const bool awaited = s->awaitedRequest == h.request;
++        if (awaited) {
+             s->replyError = error;
+             s->replyHasSurface = surface;
+-            if (surface) { s->replySurface = view; memcpy(s->replyUuid, uuid.value, 16); }
++            s->replyHasUuid = named;
++            if (named) memcpy(s->replyUuid, uuid.value, 16);
++            if (surface) s->replySurface = view;
+             s->replied = true;
+         }
+         IOLockUnlock(s->lock);
+         IOLockWakeup(s->lock, &s->replied, false);
++        // A Dbuf's answer nobody awaited -- hostRequest's two seconds ran out, or the session was stopped or evicted while it
++        // waited -- its surface back to the guest's pool now (it was never handed over, and nothing else will return it).
++        if (named && !awaited) forgetSurfaces(s, namedUuid, 1);
+         if (h.type == cc("Demt")) {
+             answerFrame(s, 0, 0, h.request);   // a dropped frame's sent from here (sendDemt)
+             forgetDemt(s, h.request);
