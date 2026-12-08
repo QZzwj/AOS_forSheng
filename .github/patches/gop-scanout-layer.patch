@@ -1,5 +1,5 @@
 diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
-index d35395a..d60cb2a 100644
+index d35395a..4dcb769 100644
 --- a/NativeLegacyDisplay.cpp
 +++ b/NativeLegacyDisplay.cpp
 @@ -1,6 +1,7 @@
@@ -131,6 +131,15 @@ index d35395a..d60cb2a 100644
              slot.memory->complete();OSSafeReleaseNULL(slot.memory);OSSafeReleaseNULL(slot.surface);
              native_legacy_direct[6]=native_legacy_direct[6]+1;
          }
+@@ -864,7 +908,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         const uint64_t firstPa=count?directPages[0]:0;
+         const uint64_t midPa=count?directPages[count/2]:0;
+         const uint64_t lastPa=count?directPages[count-1]:0;
+-        slot={surface,memory,iova,directClock,firstPa,midPa,lastPa};
++        slot={surface,memory,iova,directClock,firstPa,midPa,lastPa,nullptr};
+         native_legacy_direct[1]=native_legacy_direct[1]+1;
+         return pick;
+     }
 @@ -1033,6 +1077,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
          const OriginalLegacySwapRequest *request=stagedRequest;
          const int slot=stagedSlot;
