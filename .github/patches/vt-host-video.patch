@@ -7,12 +7,12 @@ index 60a5c61..2db382a 100644
  # macOS its thermal pressure level from them (the service thermalmonitord reads). board-clock=7 runs the calendar from the
  # PMIC counter plus the offset stored in the PMIC, and stores it when the system sets the time.
 -"kernel_args" = ["debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0", "native-source-storage=1", "native-ufs-root=1", "offline-mobile-graphics-load=1", "offline-mobile-graphics-client=1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-unit-scale=2", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-phase=4", "offline-key-events=1", "aks=1", "offline-hid-input=1", "offline-hid-home=1", "touch=4", "touch-hid=1", "buttons=1", "keyboard=1", "log=1", "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1", "data-persist=2", "backlight=1", "cpufreq=4", "dpu-scanout=2", "no-lc=1", "vsync=120", "vsync-fixed=1", "usb=1", "adsp=2", "audio=12", "wifi=5", "apfs-boot-shim=1", "ethernet=1", "bluetooth=1", "fb-half=2", "gpu-power=9", "gpu-metal=1", "fb-gpu=1", "fb-bgra=1", "gpu-dcvs=1", "gpu-addon=1", "timebase-hz=24000000", "ca-triple-buffer=1", "ca-free-wakeup=1", "uefi-watchdog=1", "ci-mps=0"]
-+"kernel_args" = ["debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0", "native-source-storage=1", "native-ufs-root=1", "offline-mobile-graphics-load=1", "offline-mobile-graphics-client=1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-unit-scale=2", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-phase=4", "offline-key-events=1", "aks=1", "offline-hid-input=1", "offline-hid-home=1", "touch=4", "touch-hid=1", "buttons=1", "keyboard=1", "log=1", "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1", "data-persist=2", "backlight=1", "cpufreq=4", "dpu-scanout=2", "no-lc=1", "vsync=120", "vsync-fixed=1", "usb=1", "adsp=2", "audio=12", "wifi=5", "apfs-boot-shim=1", "ethernet=1", "bluetooth=1", "fb-half=2", "gpu-power=9", "gpu-metal=1", "fb-gpu=1", "fb-bgra=1", "gpu-dcvs=1", "gpu-addon=1", "timebase-hz=24000000", "ca-triple-buffer=1", "ca-free-wakeup=1", "uefi-watchdog=1", "ci-mps=0", "vt-max-fps=30", "vt-direct=2"]
++"kernel_args" = ["debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0", "native-source-storage=1", "native-ufs-root=1", "offline-mobile-graphics-load=1", "offline-mobile-graphics-client=1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-unit-scale=2", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-phase=4", "offline-key-events=1", "aks=1", "offline-hid-input=1", "offline-hid-home=1", "touch=4", "touch-hid=1", "buttons=1", "keyboard=1", "log=1", "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1", "data-persist=2", "backlight=1", "cpufreq=4", "dpu-scanout=2", "no-lc=1", "vsync=120", "vsync-fixed=1", "usb=1", "adsp=2", "audio=12", "wifi=5", "apfs-boot-shim=1", "ethernet=1", "bluetooth=1", "fb-half=2", "gpu-power=9", "gpu-metal=1", "fb-gpu=1", "fb-bgra=1", "gpu-dcvs=1", "gpu-addon=1", "timebase-hz=24000000", "ca-triple-buffer=1", "ca-free-wakeup=1", "uefi-watchdog=1", "ci-mps=0", "vt-max-fps=30", "vt-direct=2", "log-display=1"]
  
  # WindowServer presents 8-bit BGRA, which the display pipes scan out directly, instead of half float converted by the GPU each frame:
  # QuartzCore's IOMFBDisplay::framebuffer_pixel_format (26C5035r, dyld_shared_cache_arm64e.03 file offset 0x5de1134) keeps 'RGhA' on
 diff --git a/drivers/QcomIris/kernel/VtHost.cpp b/drivers/QcomIris/kernel/VtHost.cpp
-index e9ee485..2d906fb 100644
+index e9ee485..2a997c1 100644
 --- a/drivers/QcomIris/kernel/VtHost.cpp
 +++ b/drivers/QcomIris/kernel/VtHost.cpp
 @@ -59,6 +59,11 @@ int proc_selfpid(void);
@@ -182,7 +182,49 @@ index e9ee485..2d906fb 100644
          s->draining = true;
          IOLockUnlock(s->lock);
          const int r = decoderCommand(s, DecCmdStop);
-@@ -1516,7 +1576,17 @@ void workerMain(void *argument, wait_result_t) {
+@@ -1424,16 +1484,24 @@ void workerMain(void *argument, wait_result_t) {
+             if (s->stopping || evictNow(s) || s->eventHead != s->eventTail) break;
+             // The lock screen's player reads each clip to its end with a new session and lets the old one go only much later
+             // (its -dec): each held its device session, some 300 MB of the host's memory and one of the reference decoder's eight, until
+-            // the host ran out (and the reference decoder refused the ninth). A session with every frame handed over after a dfin, or given
+-            // none for IdleCloseMs, let its device session go. Only the first now: the player opens the next clip's session ahead,
+-            // gives it its first frame (the clip's one sync sample) and nothing more for seconds -- closed then, it had nothing to
+-            // start again from (11-04). Sessions left open are makeRoom's.
+-            if (sessionQuiet(s) && s->finished && !s->pendingFrames) {
+-                idle = true;
+-                break;
+-            }
++            // the host ran out (and the reference decoder refused the ninth). A session given none for IdleCloseMs lets its device
++            // session go. Only the first now: the player opens the next clip's session ahead, gives it its first frame (the clip's
++            // one sync sample) and nothing more for seconds -- closed then, it had nothing to start again from (11-04). Sessions
++            // left open are makeRoom's.
++            // A dfin does not close it: IINA gives one frame and a dfin per frame, so closing on finished let go of the device
++            // session every 33 ms, and every frame started a new one and replayed the stream from its sync sample (01-09: 16
++            // sessions in 2.7 s, each in 1 out 1 drop 1). Idle means no frame for IdleCloseMs, dfin or not.
+             AbsoluteTime deadline;
+             clock_interval_to_deadline(IdleCloseMs, kMillisecondScale, &deadline);
++            if (sessionQuiet(s) && s->finished && !s->pendingFrames) {
++                uint64_t idleFor;
++                nanoseconds_to_absolutetime(uint64_t(IdleCloseMs) * 1000000, &idleFor);
++                if (mach_absolute_time() - s->lastInputAt >= idleFor) {
++                    idle = true;
++                    break;
++                }
++                if (s->lastInputAt + idleFor < deadline) deadline = s->lastInputAt + idleFor;
++            }
+             if (!s->decodeOrder && sessionQuiet(s) && s->pendingFrames && s->captureStreaming && !s->idleDrained) {
+                 uint64_t idleFor;
+                 nanoseconds_to_absolutetime(uint64_t(IdleDrainMs) * 1000000, &idleFor);
+@@ -1477,7 +1545,7 @@ void workerMain(void *argument, wait_result_t) {
+             s->finishWanted = s->draining = false;
+             IOLockUnlock(s->lock);
+             if (finish) replyStatus(s->client, h, 0);
+-            if (evicted) logEnd(s, "let go");
++            logEnd(s, evicted ? "let go" : "idle");   // "idle": closed after IdleCloseMs with no frame, not for a dfin
+             closeDevice(s);
+             IOLockLock(s->lock);
+             break;
+@@ -1516,7 +1584,17 @@ void workerMain(void *argument, wait_result_t) {
                  // Every slot without a surface (this one, or one an earlier Dbuf failed for) takes one and goes back.
                  for (unsigned i = 0; i < s->captureCount; ++i) {
                      if (s->capture[i].queued) continue;
@@ -201,7 +243,7 @@ index e9ee485..2d906fb 100644
                      requeueCapture(s, i);
                  }
              }
-@@ -2162,6 +2232,9 @@ void teardown(Session *s) {
+@@ -2162,6 +2240,9 @@ void teardown(Session *s) {
      s->sentDemtCount = 0;
      s->idleClosed = s->finished = s->evict = s->resync = false;
      s->evictDrainUntil = 0;
@@ -211,7 +253,7 @@ index e9ee485..2d906fb 100644
      s->idleDrained = false;
      s->statIn = s->statOut = s->statDropped = 0;
      s->lastOutAt = 0;
-@@ -2819,7 +2892,11 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
+@@ -2819,7 +2900,11 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
          Param uuid;
          SurfaceView view;
          bool surface = false;
@@ -224,7 +266,7 @@ index e9ee485..2d906fb 100644
              IOLockLock(s->surfaceLock);
              for (unsigned i = 0; i < s->knownCount && !surface; ++i)
                  if (s->known[i].id == surfaces[0]) { view = s->known[i].view; surface = true; }
-@@ -2837,15 +2914,23 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
+@@ -2837,15 +2922,23 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
              IOLockUnlock(s->surfaceLock);
              if (!surface) failed(42, int32_t(surfaces[0]));
          }
