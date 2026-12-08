@@ -1,5 +1,43 @@
+diff --git a/package/BootDiagExport.c b/package/BootDiagExport.c
+index cc406b4..db4417e 100644
+--- a/package/BootDiagExport.c
++++ b/package/BootDiagExport.c
+@@ -173,6 +173,7 @@ extern volatile uint32_t native_legacy_ring_count __attribute__((weak_import));
+ extern volatile uint64_t native_legacy_snap[64][2] __attribute__((weak_import));
+ extern volatile uint32_t native_legacy_snap_count __attribute__((weak_import));
+ extern volatile uint32_t native_legacy_swapstat[16] __attribute__((weak_import));
++extern volatile uint32_t native_legacy_kick_probe[16] __attribute__((weak_import));
+ extern volatile uint64_t (*native_adreno_tl)[8] __attribute__((weak_import));
+ extern volatile uint32_t native_adreno_tl_cap __attribute__((weak_import));
+ extern volatile uint32_t native_adreno_tl_count __attribute__((weak_import));
+@@ -359,7 +360,8 @@ static uint32_t touch_kept,touch_keep;
+ static uint32_t vsync_kept,vsync_keep,cpufreq_kept,cpufreq_keep;
+ 
+ static void latency_tick(void) {
+-  if (!&native_legacy_swapstat || native_legacy_swapstat[9] < 50) return;   // the home screen draws
++  // The old gate waited for 50 flips; a black panel never flips, and the rings that explain why are exactly what has to be exported.
++  if (!&native_legacy_swapstat) return;
+   boot_latency_start();
+   if (&boot_client_sampler_start) boot_client_sampler_start();
+   // Everything below allocates only now, once the home screen draws: nothing of this trace runs during startup.
+@@ -474,6 +476,15 @@ static void rings_build(void) {
+        native_legacy_swapstat[6], native_legacy_swapstat[7], native_legacy_swapstat[8], native_legacy_swapstat[9], native_legacy_swapstat[10], native_legacy_swapstat[11],
+        native_legacy_swapstat[12], native_legacy_swapstat[13], native_legacy_swapstat[14], native_legacy_swapstat[15]);
+   }
++  if (&native_legacy_kick_probe && native_legacy_kick_probe[0]) {
++    static const char f_kick[] BL_DC_STR = "# kick probe: snaps %u kicks %u maskdiff %u surfdiff %u blanked %u subst %u\n";
++    RT(f_kick, native_legacy_kick_probe[0], native_legacy_kick_probe[1], native_legacy_kick_probe[2], native_legacy_kick_probe[3],
++       native_legacy_kick_probe[4], native_legacy_kick_probe[5]);
++    static const char f_kick2[] BL_DC_STR = "# kick live: active %x snapactive %x updated %x snapupdated %x lsurf %u ssurf %u sel %x sdims %x dims %x sbg %x\n";
++    RT(f_kick2, native_legacy_kick_probe[6], native_legacy_kick_probe[7], native_legacy_kick_probe[8], native_legacy_kick_probe[9],
++       native_legacy_kick_probe[10], native_legacy_kick_probe[11], native_legacy_kick_probe[12], native_legacy_kick_probe[13],
++       native_legacy_kick_probe[14], native_legacy_kick_probe[15]);
++  }
+   if (&native_adreno_tl_count && &native_adreno_tl_cap && native_adreno_tl_cap) {
+     const uint32_t n = native_adreno_tl_count;
+     static const char f_gput[] BL_DC_STR = "# gpu timeline: T <fence> <buffers> <submit us> <cp start ticks> <cp end ticks> (19.2 MHz) <level at submit> <ring status 1 attached 2 stamps 4 page 8 acquired 16 read> <pid> <seen retired us> <ring> <priority+1> <gpu role> <ring the CP ran> <switch in flight> <restarts that replayed it> <replay us> (total %u; raw words, zero when the CP wrote nothing)\n";
 diff --git a/porting.toml b/porting.toml
-index 92c1e22..d3a291c 100644
+index 92c1e22..492c2f8 100644
 --- a/porting.toml
 +++ b/porting.toml
 @@ -356,6 +356,12 @@ revision = "5d8fedb97a1834db292fdc8f2b09b95c2c9fdb2e"
