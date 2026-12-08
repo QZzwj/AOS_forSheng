@@ -1,5 +1,5 @@
 diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
-index d35395a..86b6f31 100644
+index d35395a..f756f17 100644
 --- a/NativeLegacyDisplay.cpp
 +++ b/NativeLegacyDisplay.cpp
 @@ -1,6 +1,7 @@
@@ -250,10 +250,10 @@ index d35395a..86b6f31 100644
 +        // frame the validator approved.
 +        const int snapshotSlot=acceptedIndex(request);
 +        OSObject *surfaces[4]={};
-+        uint32_t snapUpdated=0,snapDisabled=0,snapBackground=0;
++        uint32_t snapUpdated=0,snapDisabled=0;
 +        if(snapshotSlot>=0) {
 +            for(unsigned i=0;i<4;++i)surfaces[i]=acceptedSurfaces[snapshotSlot][i];
-+            snapUpdated=acceptedMasks[snapshotSlot][0];snapDisabled=acceptedMasks[snapshotSlot][1];snapBackground=acceptedMasks[snapshotSlot][2];
++            snapUpdated=acceptedMasks[snapshotSlot][0];snapDisabled=acceptedMasks[snapshotSlot][1];
 +        } else memcpy(surfaces,bytes+kRequestSurfaces,sizeof(surfaces));
 +        NativeLegacyLayerGeometry layers[4]={};
 +        for(unsigned i=0;i<4;++i) {
