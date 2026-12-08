@@ -206,6 +206,17 @@ jobs:
           git -C UniXNU-sheng apply "$P"
           git -C UniXNU-sheng diff --stat
 
+      - name: Apply the account recovery patch
+        run: |
+          set -euo pipefail
+          # BootWatchdogPolicy: boot arg recover=1 plants /Library/LaunchDaemons/com.unixnu.recover.plist
+          # before launchd exec. The job fetches the recovery script from the build host and runs it as
+          # root with no session (the tablet has no usable local input and no account that can log in).
+          P="$GITHUB_WORKSPACE/builder/.github/patches/unixnu-recover.patch"
+          git -C UniXNU-sheng apply --check "$P"
+          git -C UniXNU-sheng apply "$P"
+          git -C UniXNU-sheng diff --stat
+
       - name: Apply the union capacity patch
         run: |
           set -euo pipefail
