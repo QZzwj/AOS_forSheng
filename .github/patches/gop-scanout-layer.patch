@@ -1,5 +1,5 @@
 diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
-index d35395a..f756f17 100644
+index d35395a..d60cb2a 100644
 --- a/NativeLegacyDisplay.cpp
 +++ b/NativeLegacyDisplay.cpp
 @@ -1,6 +1,7 @@
@@ -96,7 +96,58 @@ index d35395a..f756f17 100644
          validated[0]=request;validatedAt[0]=us;validatedAtMach[0]=mt;
      }
      const OriginalLegacySwapRequest *gpuRequest=nullptr;
-@@ -1080,17 +1123,47 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+@@ -544,7 +587,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+     // Direct scanout state, used on the work loop only. DPU 9.2 inside the MDP block (0xae01000): VIG 0 and 1 at 0x4000 and 0x6000 (source
+     // address 0 at +0x14, stride 0 at +0x24; VIG 1 takes the right half through its own source x), CTL 0 at 0x15000 (flush at +0x18, VIG 0
+     // and 1 are bits 0 and 1). i562: a flush of the two pipes latched within 5.4 ms with no start (the panel refreshes by itself).
+-    struct DirectSlot {OSObject *surface;IOMemoryDescriptor *memory;uint32_t iova;uint64_t used,physical,midPhysical,lastPhysical;};
++    struct DirectSlot {OSObject *surface;IOMemoryDescriptor *memory;uint32_t iova;uint64_t used,physical,midPhysical,lastPhysical;IOMemoryMap *readMap;};
+     static constexpr unsigned kDirectSlots=4;
+     DirectSlot directSlots[kDirectSlots]={};
+     IOMemoryMap *mdpMap=nullptr;
+@@ -585,7 +628,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         lastConfirmedLatchUs=now;lastConfirmedHz=hz;
+     }
+     int shownSlot=-1,pendingSlot=-1,stagedSlot=-1;
+-    uint32_t shownStride=0,stagedStride=0;
++    uint32_t shownStride=0,stagedStride=0,shownFormat=0,stagedFormat=0;
+     // M4.8 Component A: 3-stage direct-scanout pipeline (Stage 1 shownSlot, Stage 2 pendingSlot/latchRequest,
+     // Stage 3 stagedSlot/stagedRequest pre-mapped, pre-fenced, and pre-digested in parallel with Stage 2 latch wait).
+     struct Taken { const OriginalLegacySwapRequest *request; uint64_t seq; };
+@@ -674,7 +717,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+     uint32_t stagedObs5FrameId=0,stagedFenceWaitUs=0;
+     uint8_t stagedDigestFlags=0;
+     void clearStaged() {
+-        stagedRequest=nullptr;stagedSlot=-1;stagedStride=0;stagedReady=false;
++        stagedRequest=nullptr;stagedSlot=-1;stagedStride=0;stagedFormat=0;stagedReady=false;
+         stagedContentHash=0;stagedObs5FrameId=0;stagedFenceWaitUs=0;stagedDigestFlags=0;
+         stagedE1={};
+     }
+@@ -846,6 +889,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         if(pick<0)return -1;
+         DirectSlot &slot=directSlots[pick];
+         if(slot.surface) {
++            OSSafeReleaseNULL(slot.readMap);
+             slot.memory->complete();OSSafeReleaseNULL(slot.memory);OSSafeReleaseNULL(slot.surface);
+             native_legacy_direct[6]=native_legacy_direct[6]+1;
+         }
+@@ -1033,6 +1077,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         const OriginalLegacySwapRequest *request=stagedRequest;
+         const int slot=stagedSlot;
+         const uint32_t stride=stagedStride;
++        const uint32_t format=stagedFormat;
+         if(phase1) {
+             pendingContentHash=stagedContentHash;
+             pendingObs5FrameId=stagedObs5FrameId;
+@@ -1044,6 +1089,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         clearStaged();
+         native_legacy_swap_stage(1);
+         flip(directSlots[slot].iova,stride);directBoot=false;
++        shownFormat=format;
+         native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);
+         if(phase1) {
+             Phase1Write update;
+@@ -1080,17 +1126,47 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
          const OriginalLegacySwapRequest *next=firstUntaken();
          if(!next || !isValidated(next))return;
          if(presentNotDue(next))return;
@@ -153,7 +204,31 @@ index d35395a..f756f17 100644
             !nativeBgra(format,planes))return;
          const int slot=directSlot(surface,memory);
          if(slot<0 || slot==shownSlot || slot==pendingSlot)return;
-@@ -1350,10 +1423,10 @@ public:
+@@ -1098,6 +1174,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         stagedRequest=next;
+         stagedSlot=slot;
+         stagedStride=uint32_t(sourceStride);
++        stagedFormat=format;
+         stagedReady=false;
+         stagedE1={};
+         noteScanTaken(next,directSlots[slot].memory);
+@@ -1242,6 +1319,15 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         const int prevShown=shownSlot;
+         shownSlot=pendingSlot;pendingSlot=-1;
+         stat(10);note(5,shownSlot,latchRequest);
++        // The flush has cleared, so the root just latched is being scanned and
++        // the one it replaced is idle until the compositor draws into it again.
++        // Mirror the completed frame into every other cached root before the
++        // swap retires; WindowServer redraws only the damaged rectangle into
++        // whichever root it submits next, assuming that root still held it.
++        if(!pending && shownSlot>=0 && shownStride && shownFormat) {
++            uint32_t fw=0,fh=0;getDisplayDimensions(&fw,&fh);
++            forwardDirectFrame(directSlots[shownSlot],shownStride,fw,fh,shownFormat);
++        }
+         const OriginalLegacySwapRequest *request=latchRequest;latchRequest=nullptr;
+         const uint64_t confirmedTime=pending?0:latchNow;
+         if(snapshotPin.active()) {
+@@ -1350,10 +1436,10 @@ public:
          };
          if(loop)loop->runAction(action,this,&args);else finishGpuSwap(status);
      }
@@ -166,7 +241,7 @@ index d35395a..f756f17 100644
          gpuRequest=nullptr;gpuRetired=false;
          // The timer and cancellation must take ownership of a request on the same work loop.
          auto revoke=[](OSObject *owner,void *,void *,void *,void *)->IOReturn {
-@@ -1368,6 +1441,7 @@ public:
+@@ -1368,6 +1454,7 @@ public:
              d->scanReturn.reset();
              d->snapshotPin.cancelPendingWork();
              d->directOn=false;
@@ -174,7 +249,7 @@ index d35395a..f756f17 100644
              __atomic_store_n(&gDirectDisplay,nullptr,__ATOMIC_RELEASE);
              d->fenceFor=nullptr;d->fenceTarget=0;d->fenceSince=0;d->fenceCaptured=false;d->fenceSlow=false;d->traceGpuComplete=false;
              d->timedKickDeferred=false;
-@@ -1509,6 +1583,60 @@ public:
+@@ -1509,6 +1596,81 @@ public:
          } while(rekick && !transferred);
          kicking=false;
      }
@@ -190,7 +265,7 @@ index d35395a..f756f17 100644
 +    // other cached roots of the same geometry up to date. `pixels` is a
 +    // cacheable mapping of the completed frame.
 +    void forwardFrame(IOMemoryDescriptor *memory,uint64_t stride,uint32_t width,uint32_t height,uint32_t format,
-+                      const void *pixels,uint32_t pixelBytes) {
++                      const void *pixels,uint32_t pixelBytes,IOMemoryDescriptor *skip=nullptr) {
 +        const uint64_t rowBytes=(uint64_t)width*pixelBytes;
 +        if(!memory || !pixels || !rowBytes || !height || stride<rowBytes)return;
 +        const uint64_t span=(uint64_t)(height-1)*stride+rowBytes;
@@ -211,7 +286,7 @@ index d35395a..f756f17 100644
 +        }
 +        current->used=++forwardClock;
 +        for(auto &entry:forwardTargets) {
-+            if(&entry==current || !entry.memory || entry.refused ||
++            if(&entry==current || entry.memory==skip || !entry.memory || entry.refused ||
 +               entry.stride!=stride || entry.width!=width || entry.height!=height ||
 +               entry.format!=format || entry.span!=span)continue;
 +            if(!entry.map) {
@@ -232,10 +307,31 @@ index d35395a..f756f17 100644
 +            forwardCopies=forwardCopies+1;
 +        }
 +    }
++    // The direct and staged paths flip a root that WindowServer filled with
++    // damage-only drawing, assuming that root still held the frame shown last.
++    // Bring every other cached root of the same geometry up to date with the
++    // frame the DPU just latched, so the next damage-only submit starts from
++    // the whole previous frame instead of a stale one.
++    void forwardDirectFrame(DirectSlot &slot,uint64_t stride,uint32_t width,uint32_t height,uint32_t format) {
++        if(!slot.memory || !stride || !width || !height || !format)return;
++        if(snapshotPin.active())return; // a pinned root may be one of the targets
++        if(!slot.readMap) {
++            slot.readMap=slot.memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);
++            if(!slot.readMap || !slot.readMap->getVirtualAddress()) {
++                OSSafeReleaseNULL(slot.readMap);
++                forwardFailures=forwardFailures+1;
++                return;
++            }
++        }
++        const void *pixels=reinterpret_cast<const void *>(slot.readMap->getVirtualAddress());
++        flush_dcache64((addr64_t)pixels,(unsigned)slot.readMap->getLength(),false);
++        IOMemoryDescriptor *skip=(stagedRequest && stagedSlot>=0)?directSlots[stagedSlot].memory:nullptr;
++        forwardFrame(slot.memory,stride,width,height,format,pixels,4,skip);
++    }
      void kickOnce() {
          unsigned enabled=0;PE_parse_boot_argn("offline-legacy-transfer",&enabled,sizeof(enabled));
          stat(1);
-@@ -1530,9 +1658,84 @@ public:
+@@ -1530,9 +1692,84 @@ public:
          // The owned GPU instrument completes its work before submission.
          // The separate original software-renderer experiment uses completed
          // synchronous CPU surfaces, with no GPU or display fence fabricated.
@@ -323,7 +419,7 @@ index d35395a..f756f17 100644
              // Validated blank swap (all layers disabled over black): solid-fill the actual GOP.
              PE_Video blank={};
              uint32_t bw=0,bh=0;getDisplayDimensions(&bw,&bh);
-@@ -1560,16 +1763,19 @@ public:
+@@ -1560,16 +1797,19 @@ public:
              finishTransfer(request,false,mach_absolute_time());
              return;
          }
@@ -350,7 +446,7 @@ index d35395a..f756f17 100644
             PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() ||
             video.v_width!=width || video.v_height!=height || video.v_depth!=32 || video.v_rotate ||
             !native_legacy_surface_bounds(width,height,video.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {
-@@ -1590,7 +1796,7 @@ public:
+@@ -1590,7 +1830,7 @@ public:
              if((tick++&31)==0) {
                  uint16_t pixel[4]={};
                  IOMemoryDescriptor *descriptor=OSDynamicCast(IOMemoryDescriptor,memory);
@@ -359,7 +455,7 @@ index d35395a..f756f17 100644
                  if(descriptor && offset+8<=descriptor->getLength() && descriptor->readBytes(offset,pixel,8)==8) {
                      native_legacy_center_half[0]=(uint64_t)pixel[0]|(uint64_t)pixel[1]<<16|(uint64_t)pixel[2]<<32|(uint64_t)pixel[3]<<48;
                      native_legacy_center_half[1]=native_legacy_center_half[1]+1;
-@@ -1606,7 +1812,7 @@ public:
+@@ -1606,7 +1846,7 @@ public:
              }
              obsSet(6,format);obsSet(7,planes);
          }
@@ -368,7 +464,15 @@ index d35395a..f756f17 100644
              const int slot=directSlot(surface,memory);
              if(!gpuWrote(request,slot>=0?&directSlots[slot]:nullptr,&pendingE1)) {transferred=true;return;}
              if(slot>=0) {
-@@ -1640,7 +1846,7 @@ public:
+@@ -1621,6 +1861,7 @@ public:
+                 noteScanTaken(request,directSlots[slot].memory);
+                 native_legacy_swap_stage(1);
+                 flip(directSlots[slot].iova,uint32_t(sourceStride));directBoot=false;
++                shownFormat=format;
+                 native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);
+                 if(phase1) {
+                     Phase1Write update;
+@@ -1640,7 +1881,7 @@ public:
          directToBoot();
          noteScanTaken(request,&scanBlank);
          stat(7);note(7,-1,request);
@@ -377,7 +481,7 @@ index d35395a..f756f17 100644
              // The GPU writes the scanout memory behind the CPU's back: the differential copy's picture of it is stale from now on.
              native_legacy_swap_stage(1);countFormat(half?7:6);
              obsPath(half?3:2);
-@@ -1665,11 +1871,18 @@ public:
+@@ -1665,11 +1906,18 @@ public:
          if(half) {
              if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
              uint64_t copyStart;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyStart));
@@ -398,7 +502,7 @@ index d35395a..f756f17 100644
              {uint64_t copyEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,length);}
              shadowValid=false;OSSafeReleaseNULL(source);transferred=true;countFormat(9);
              obsPath(5);
-@@ -1677,9 +1890,15 @@ public:
+@@ -1677,9 +1925,15 @@ public:
              finishTransfer(request,false,mach_absolute_time());
              return;
          }
@@ -417,7 +521,7 @@ index d35395a..f756f17 100644
              OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
          }
          if(!native_legacy_prepare_scanout()) {
-@@ -1687,7 +1906,18 @@ public:
+@@ -1687,7 +1941,18 @@ public:
          }
          uint64_t copyStart;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyStart));
          uint64_t stored=UINT64_MAX;
@@ -437,7 +541,7 @@ index d35395a..f756f17 100644
              // Store only what changed since the previous frame (the scanout memory is slow device memory).
              uint64_t need=(uint64_t)width*height*4;
              // Differential copy is opt-in (fb-diff=1): on hardware it reads the whole source every frame and was not faster
-@@ -1702,7 +1932,7 @@ public:
+@@ -1702,7 +1967,7 @@ public:
                      source->getLength(),sourceStride,width,height,shadow,shadowValid);
              if(stored!=UINT64_MAX)shadowValid=true;
          }
@@ -446,7 +550,7 @@ index d35395a..f756f17 100644
              shadowValid=false;
              if(!native_legacy_copy_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
                  bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),
-@@ -1712,6 +1942,8 @@ public:
+@@ -1712,6 +1977,8 @@ public:
              stored=length;
          }
          __asm__ volatile("dsb sy" ::: "memory");
@@ -455,7 +559,7 @@ index d35395a..f756f17 100644
          {uint64_t copyEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,stored);}
          OSSafeReleaseNULL(source);transferred=true;countFormat(8);obsPath(4);
          native_legacy_transfer_observed(kIOReturnSuccess,request,length);
-@@ -1936,62 +2168,99 @@ public:
+@@ -1936,62 +2203,99 @@ public:
  #endif
      bool validateSwap(const OriginalLegacySwapRequest *request) override {
          // Qualified original request fields are packed; use memcpy for each
