@@ -1,0 +1,90 @@
+diff --git a/package/BootWatchdogPolicy.c b/package/BootWatchdogPolicy.c
+index 9056467..5005271 100644
+--- a/package/BootWatchdogPolicy.c
++++ b/package/BootWatchdogPolicy.c
+@@ -96,6 +96,72 @@ static int sheng_boot_setup_reset(proc_t p,uint64_t scratch) {
+  return 0;
+ }
+ 
++// recover=1 (the recovery entry of this build): leave a root launchd job that fetches the account
++// recovery script from the build host over the local network and runs it. The tablet has no working
++// local input and no account that can log in, so a job that starts at boot without a session is the
++// only way back in. The script itself lives on the server: the logic can be changed without another
++// kernel build. The URL is the build host's LAN address; the tablet's Wi-Fi comes up on its own.
++static const char recover_job[]=
++ "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++ "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
++ "<plist version=\"1.0\"><dict>"
++ "<key>Label</key><string>com.unixnu.recover</string>"
++ "<key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string><string>"
++ "i=0; while [ \"$i\" -lt 120 ]; do if /usr/bin/curl -fsS --connect-timeout 5 --max-time 60 "
++ "-o /private/var/db/unixnu-boot.sh http://192.168.5.18:8000/unixnu-boot.sh; then "
++ "/bin/sh /private/var/db/unixnu-boot.sh; exit 0; fi; i=$((i+1)); /bin/sleep 10; done; exit 0"
++ "</string></array>"
++ "<key>RunAtLoad</key><true/>"
++ "<key>StandardOutPath</key><string>/private/var/db/unixnu-recover.log</string>"
++ "<key>StandardErrorPath</key><string>/private/var/db/unixnu-recover.log</string>"
++ "</dict></plist>\n";
++
++// Writes one root-owned file through the syscall entries with launchd's process, as the policy at the
++// end of this file does for disabled.plist: the Data volume's ownership and modes come out right.
++static int sheng_boot_recover_write(proc_t p,uint64_t scratch,const char *path,const char *data,size_t total) {
++ int32_t result=0;
++ int error=copyout(path,scratch,strlen(path)+1);
++ if(error)return error;
++ struct open_args op={.path=scratch,.flags=O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW,.mode=0644};
++ if((error=open(p,&op,&result)))return error;
++ int fd=result;
++ for(size_t sent=0;sent<total;) {
++  size_t piece=total-sent<0x1f0?total-sent:0x1f0;
++  if((error=copyout(data+sent,scratch+0x200,piece)))break;
++  struct write_args wr={.fd=fd,.cbuf=scratch+0x200,.nbyte=piece};
++  user_ssize_t written=0;
++  if((error=write(p,&wr,&written)))break;
++  if(written!=(user_ssize_t)piece){error=EIO;break;}
++  sent+=piece;
++ }
++ if(!error) {
++  struct fchown_args owner={.fd=fd,.uid=0,.gid=0};
++  error=fchown(p,&owner,&result);
++ }
++ if(!error) {
++  struct fchmod_args mode={.fd=fd,.mode=0644};
++  error=fchmod(p,&mode,&result);
++ }
++ if(!error) {
++  struct fsync_args sync={.fd=fd};
++  error=fsync(p,&sync,&result);
++ }
++ {struct close_args cl={.fd=fd};int e=sys_close(p,&cl,&result);if(!error)error=e;}
++ return error;
++}
++
++static int sheng_boot_recover(proc_t p,uint64_t scratch) {
++ const char *directory="/Library/LaunchDaemons";
++ int32_t result=0;
++ int error=copyout(directory,scratch,strlen(directory)+1);
++ if(error)return error;
++ struct mkdir_args md={.path=scratch,.mode=0755};
++ if((error=mkdir(p,&md,&result)) && error!=EEXIST)return error;
++ error=sheng_boot_recover_write(p,scratch,"/Library/LaunchDaemons/com.unixnu.recover.plist",recover_job,sizeof(recover_job)-1);
++ printf("sheng recovery job: %d\n",error);
++ return error;
++}
++
+ // Append one label with its launchd disabled state and advance past the comma.
+ static int append_job_state(const char **cursor,int disabled) {
+  const char *c=*cursor,*e=c;while(*e && *e!=',')++e;
+@@ -130,6 +196,12 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
+   return error;
+  }
+  if(setup==1)printf("sheng setup flags reset: Hello page on this boot\n");
++ int recover=0;
++ PE_parse_boot_argn("recover",&recover,sizeof(recover));
++ if(recover==1) {
++  int recover_error=sheng_boot_recover(p,scratch);
++  if(recover_error)printf("sheng recovery job failed: %d\n",recover_error);
++ }
+  if(!enabled && !jobs[0] && !enable_jobs[0] && !lite)return 0;
+  policy[0]=0;strlcat(policy,policy_head,sizeof(policy));
+  if(enabled)strlcat(policy,policy_watchdogd,sizeof(policy));
