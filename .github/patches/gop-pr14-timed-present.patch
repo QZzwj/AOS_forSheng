@@ -52,7 +52,7 @@ index d35395a..a26472a 100644
              fenceWatchArmed=true;
              native_adreno_arm_display_watch(e1SurfTarget[0],e1SurfTarget[1],fenceTarget,useSurf);
 -            fenceTimer->setTimeoutUS(2000);
-+            fenceTimer->setTimeoutUS(12000);
++            fenceTimer->setTimeoutUS(2000);
          } else {
              fenceTimer->setTimeoutUS(200);
          }
