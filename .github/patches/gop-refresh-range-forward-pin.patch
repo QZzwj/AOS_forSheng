@@ -1,0 +1,71 @@
+diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
+index 4dcb769..277409f 100644
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -1567,8 +1567,10 @@ public:
+     // The render server paces its display timer by the minimum refresh interval in IOMFBDisplayRefresh (int-209: no vsync client ever
+     // registered, frames came every 16.7 ms), and the generic slot 301 fixes it at 1/60 s. With vsync=<Hz> it reports the panel's
+     // own rate instead; the maximum interval and the step keep the original values. Words in 32.32 seconds, then their mach times.
+-    // The original maximum interval is 1/24 s (int-240), which offers the render server a 24 to vsync Hz range. The panel has no
+-    // variable refresh, so vsync-fixed=1 reports the maximum interval equal to the minimum: one fixed rate.
++    // The original maximum interval is 1/24 s (int-240), which offers the render server a 24 to vsync Hz range. vsync-fixed=1 keeps
++    // that range and only moves the minimum interval to the panel rate; collapsing the range to one rate made the render server treat
++    // the panel as unfixed, never register a vsync client and fall back to its own 60 Hz timer (the desktop lost its 120 Hz). Only a
++    // caller that explicitly asks for a fixed interval (fixed) collapses it.
+     bool getRefreshAttributes(uint64_t *words,bool fixed) override {
+         if(!IOMobileFramebufferLegacy::getRefreshAttributes(words,fixed) || !words)return false;
+         unsigned hz=native_legacy_refresh_hz();
+@@ -1577,7 +1579,7 @@ public:
+         const uint64_t interval=(1ull<<32)/hz;
+         uint64_t machTime=0;nanoseconds_to_absolutetime(interval*1000000000ull>>32,&machTime);
+         words[0]=interval;words[1]=machTime;
+-        if(fixed || locked==1){words[2]=interval;words[3]=machTime;}
++        if(fixed){words[2]=interval;words[3]=machTime;}
+         native_legacy_vsync_observed(5,hz);
+         return true;
+     }
+@@ -1608,7 +1610,8 @@ public:
+     // other cached roots of the same geometry up to date. `pixels` is a
+     // cacheable mapping of the completed frame.
+     void forwardFrame(IOMemoryDescriptor *memory,uint64_t stride,uint32_t width,uint32_t height,uint32_t format,
+-                      const void *pixels,uint32_t pixelBytes,IOMemoryDescriptor *skip=nullptr) {
++                      const void *pixels,uint32_t pixelBytes,IOMemoryDescriptor *skip=nullptr,
++                      IOMemoryDescriptor *skip2=nullptr) {
+         const uint64_t rowBytes=(uint64_t)width*pixelBytes;
+         if(!memory || !pixels || !rowBytes || !height || stride<rowBytes)return;
+         const uint64_t span=(uint64_t)(height-1)*stride+rowBytes;
+@@ -1629,7 +1632,7 @@ public:
+         }
+         current->used=++forwardClock;
+         for(auto &entry:forwardTargets) {
+-            if(&entry==current || entry.memory==skip || !entry.memory || entry.refused ||
++            if(&entry==current || entry.memory==skip || entry.memory==skip2 || !entry.memory || entry.refused ||
+                entry.stride!=stride || entry.width!=width || entry.height!=height ||
+                entry.format!=format || entry.span!=span)continue;
+             if(!entry.map) {
+@@ -1657,7 +1660,6 @@ public:
+     // the whole previous frame instead of a stale one.
+     void forwardDirectFrame(DirectSlot &slot,uint64_t stride,uint32_t width,uint32_t height,uint32_t format) {
+         if(!slot.memory || !stride || !width || !height || !format)return;
+-        if(snapshotPin.active())return; // a pinned root may be one of the targets
+         if(!slot.readMap) {
+             slot.readMap=slot.memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);
+             if(!slot.readMap || !slot.readMap->getVirtualAddress()) {
+@@ -1669,7 +1671,16 @@ public:
+         const void *pixels=reinterpret_cast<const void *>(slot.readMap->getVirtualAddress());
+         flush_dcache64((addr64_t)pixels,(unsigned)slot.readMap->getLength(),false);
+         IOMemoryDescriptor *skip=(stagedRequest && stagedSlot>=0)?directSlots[stagedSlot].memory:nullptr;
+-        forwardFrame(slot.memory,stride,width,height,format,pixels,4,skip);
++        // A snapshot pins one root while its thread reads it; that root is still
++        // stale like the others, but it is being read right now, so keep it out
++        // of the copy set instead of skipping the whole forward. Skipping the
++        // forward left every other root stale and the next damage-only submit
++        // drew the moving keyboard over an old frame (the smeared trail).
++        IOMemoryDescriptor *pinned=nullptr;
++        if(snapshotPin.active() && snapshotPin.pinnedPage)
++            pinned=const_cast<IOMemoryDescriptor *>(reinterpret_cast<const IOMemoryDescriptor *>(snapshotPin.pinnedPage));
++        if(pinned==slot.memory)pinned=nullptr;
++        forwardFrame(slot.memory,stride,width,height,format,pixels,4,skip,pinned);
+     }
+     void kickOnce() {
+         unsigned enabled=0;PE_parse_boot_argn("offline-legacy-transfer",&enabled,sizeof(enabled));

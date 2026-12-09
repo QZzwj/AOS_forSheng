@@ -1,0 +1,255 @@
+diff --git a/package/ShengBattery.cpp b/package/ShengBattery.cpp
+index 689aa3d..219be21 100644
+--- a/package/ShengBattery.cpp
++++ b/package/ShengBattery.cpp
+@@ -8,7 +8,8 @@
+ // IOInterruptEventSource (no provider: a software event), so the DSP thread never waits for this driver. One request is in flight at a
+ // time; a 2 s timer gives up on an unanswered one. Battery notifications start a refresh at once, and a 60 s timer refreshes in any case
+ // (the fields that hardly change, every tenth time). Charging itself is the DSP firmware's; writes synchronize keyboard attachment and the input current
+-// limit on a computer's USB port (ShengBattmgr.c; boot argument usb-sdp-ma, 0 leaves the firmware's limit).
++// limit on a computer's USB port (ShengBattmgr.c; boot argument usb-sdp-ma, 0 leaves the firmware's limit) and on other ports (boot argument
++// usb-pd-ma, 0 leaves the firmware's limit).
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOWorkLoop.h>
+ #include <IOKit/IOTimerEventSource.h>
+@@ -93,6 +94,7 @@ class ShengBattery : public IOPMPowerSource {
+     uint32_t cableGeneration = 0;
+     IOTimerEventSource *authTimer = nullptr;
+     uint32_t sdpLimit = 0;
++    uint32_t pdLimit = 0;
+     ShengAdspChannel *channel = nullptr;
+     IOTimerEventSource *ucsiTimer = nullptr;
+     uint8_t ucsiOut[kMessage];
+@@ -228,7 +230,7 @@ class ShengBattery : public IOPMPowerSource {
+         if (s.raw_mah > 0) number("AppleRawCurrentCapacity", s.raw_mah);
+         if (s.full_mah > 0) {number("AppleRawMaxCapacity", s.full_mah); number("NominalChargeCapacity", s.full_mah);}
+         if (s.design_mah > 0) number("DesignCapacity", s.design_mah);
+-        OSDictionary *adapter = OSDictionary::withCapacity(5);
++        OSDictionary *adapter = OSDictionary::withCapacity(6);
+         if (adapter) {
+             OSNumber *family = OSNumber::withNumber(s.adapter_family, 32);
+             if (family) {adapter->setObject(kIOPMPSAdapterDetailsFamilyKey, family); family->release();}
+@@ -238,6 +240,14 @@ class ShengBattery : public IOPMPowerSource {
+                 if (w) {adapter->setObject(kIOPMPSAdapterDetailsWattsKey, w); w->release();}
+                 if (mv) {adapter->setObject(kIOPMPSAdapterDetailsVoltage, mv); mv->release();}
+                 if (ma) {adapter->setObject(kIOPMPSAdapterDetailsAmperageKey, ma); ma->release();}
++                // IOPM.h has no key for the authentication result, so publish it as a plain string key. A charger is authenticated
++                // when either fuel gauge marked it so; the value is absent until the firmware has answered.
++                if (((bm.valid >> BmAuthentic) & 1) || ((bm.valid >> BmSlaveAuthentic) & 1)) {
++                    const bool authentic = (((bm.valid >> BmAuthentic) & 1) && bm.value[BmAuthentic]) ||
++                                           (((bm.valid >> BmSlaveAuthentic) & 1) && bm.value[BmSlaveAuthentic]);
++                    OSNumber *a = OSNumber::withNumber(authentic ? 1 : 0, 32);
++                    if (a) {adapter->setObject("AdapterAuthenticated", a); a->release();}
++                }
+             }
+             const OSSymbol *key = OSSymbol::withCString(kIOPMPSAdapterDetailsKey);
+             if (key) setPSProperty(key, adapter);
+@@ -305,6 +315,7 @@ class ShengBattery : public IOPMPowerSource {
+                 sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);
+                 self->cableKnown = self->usbDisconnected = false;
+                 self->bm.sdp_limit_ua = self->sdpLimit;
++                self->bm.pd_limit_ua = self->pdLimit;
+                 self->wasUp = false;
+             }
+             const bool before = self->wasUp;
+@@ -323,7 +334,7 @@ class ShengBattery : public IOPMPowerSource {
+             }
+             if (!up && before) {
+                 self->request->cancelTimeout(); self->authTimer->cancelTimeout();
+-                sheng_battmgr_init(&self->bm); self->bm.sdp_limit_ua = self->sdpLimit;
++                sheng_battmgr_init(&self->bm); self->bm.sdp_limit_ua = self->sdpLimit; self->bm.pd_limit_ua = self->pdLimit;
+                 sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);
+                 self->cableKnown = self->usbDisconnected = false;
+             }
+@@ -404,6 +415,8 @@ public:
+         uint32_t ma = 0;
+         if (PE_parse_boot_argn("usb-sdp-ma", &ma, sizeof ma)) bm.sdp_limit_ua = ma > 3000 ? 3000000u : ma * 1000u;
+         sdpLimit = bm.sdp_limit_ua;
++        if (PE_parse_boot_argn("usb-pd-ma", &ma, sizeof ma)) bm.pd_limit_ua = ma > 3000 ? 3000000u : ma * 1000u;
++        pdLimit = bm.pd_limit_ua;
+         uint32_t delay = 0;
+         if (PE_parse_boot_argn("ucsi-delay", &delay, sizeof delay)) ucsiDelayMs = delay > 600 ? 600000u : delay * 1000u;
+         loop = IOWorkLoop::workLoop();
+diff --git a/package/ShengBattmgr.c b/package/ShengBattmgr.c
+index 4d7527f..9e35535 100644
+--- a/package/ShengBattmgr.c
++++ b/package/ShengBattmgr.c
+@@ -22,7 +22,7 @@ static const struct {uint8_t opcode, property, slow;} kFields[BmFields] = {
+     [BmUsbCurrent] = {SHENG_BATTMGR_OP_USB_GET, 3, 0},
+     [BmTimeToEmpty] = {SHENG_BATTMGR_OP_BATTERY_GET, 21, 0},
+     [BmTimeToFull] = {SHENG_BATTMGR_OP_BATTERY_GET, 20, 0},
+-    /* the fuel gauges: remaining and full charge of each (mAh) */
++    /* the fuel gauges: remaining and full charge of each (same unit; milliampere hours on this board, like the capacity properties) */
+     [BmGauge1Remaining] = {SHENG_BATTMGR_OP_BOARD_GET, 0x8a, 0},
+     [BmGauge1Full] = {SHENG_BATTMGR_OP_BOARD_GET, 0x8b, 0},
+     [BmGauge2Remaining] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa6, 0},
+@@ -138,10 +138,16 @@ uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_B
+ }
+ 
+ /* The input current limit a port type gets from the host side: a standard port (SDP 1) the configured value, a charging downstream port
+- * (CDP 3) its 1.5 A; others (dedicated chargers, Type-C current, PD contracts) are the firmware's own. */
++ * (CDP 3) its 1.5 A; others (dedicated chargers, Type-C current, PD contracts) the configured value, or, with none configured, what the
++ * port advertises (its maximum current) up to 3 A, which is the contract a USB device stack takes after configuration. */
+ static uint32_t wanted_limit(const ShengBattmgr *b, int port)
+ {
+-    return port == 1 ? b->sdp_limit_ua : port == 3 ? 1500000u : 0u;
++    if (port == 1) return b->sdp_limit_ua;
++    if (port == 3) return 1500000u;
++    if (b->pd_limit_ua) return b->pd_limit_ua;
++    if (!((b->valid >> BmUsbMax) & 1)) return 0;
++    const int32_t advertised = b->value[BmUsbMax];
++    return advertised > 0 ? (uint32_t)(advertised > 3000000 ? 3000000 : advertised) : 0;
+ }
+ 
+ /* After a cycle: a set is due when the port wants a higher limit than the firmware reports, at most three tries per port type. */
+@@ -249,6 +255,7 @@ void sheng_battmgr_snapshot(const ShengBattmgr *b, ShengBatterySnapshot *s)
+ #define HAS(f) (((b->valid | b->charge_known) >> (f)) & 1u)
+ #define V(f) (b->value[(f)])
+     const int status = HAS(BmStatus) ? V(BmStatus) : 0;  /* POWER_SUPPLY_STATUS: 1 charging, 2 discharging, 3 not charging, 4 full */
++    const int current_ua = HAS(BmCurrent) ? -V(BmCurrent) : 0;  /* the firmware reports discharge positive */
+     s->present = HAS(BmPresent) ? V(BmPresent) != 0 : HAS(BmCapacity);
+     s->external_known = HAS(BmUsbOnline);
+     s->status_known = HAS(BmStatus);
+@@ -259,11 +266,13 @@ void sheng_battmgr_snapshot(const ShengBattmgr *b, ShengBatterySnapshot *s)
+     int percent = full > 0 ? (int)((remaining * 100 + full / 2) / full) : HAS(BmCapacity) ? (V(BmCapacity) + 50) / 100 : 0;
+     s->percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
+     s->charge_known = full > 0 || HAS(BmCapacity);
+-    s->charging = s->external && status == 1;
++    /* The status alone lags: a charger that reports "not charging" (or still "discharging" after it was plugged) while the battery takes
++     * current is charging. At full, a trickle is not. */
++    s->charging = s->external && status != 4 && (status == 1 || current_ua > 0);
+     s->fully_charged = s->external && (status == 4 || s->percent == 100);
+     s->critical = s->present && s->external_known && !s->external && s->percent <= 2;
+     s->voltage_mv = HAS(BmVoltage) ? V(BmVoltage) / 1000 : 0;
+-    s->current_ma = HAS(BmCurrent) ? -V(BmCurrent) / 1000 : 0;
++    s->current_ma = current_ua / 1000;
+     /* -40 to 90 C; the firmware answers a fixed out-of-range value when it has no reading */
+     s->temperature_valid = HAS(BmTemperature) && V(BmTemperature) >= -4000 && V(BmTemperature) <= 9000;
+     s->temperature = s->temperature_valid ? V(BmTemperature) : 0;
+diff --git a/package/ShengBattmgr.h b/package/ShengBattmgr.h
+index fa9d370..bb6ad36 100644
+--- a/package/ShengBattmgr.h
++++ b/package/ShengBattmgr.h
+@@ -4,8 +4,9 @@
+  * when something changed. This is the message codec, the refresh cycle (one request in flight, the next one only when it is answered
+  * or the owner's timer gives up on it) and the mapping to what iOS reads from a power source. No I/O, no waits: the owner sends the
+  * bytes and feeds back what arrives. Charging itself stays with the DSP firmware; settings written here are keyboard attachment and the USB input current
+- * limit on a computer's port, which the firmware keeps low until the host side asks for more (as a USB device stack does once the
+- * port configured it). */
++ * limit, which the firmware keeps low until the host side asks for more (as a USB device stack does once the port configured it): the
++ * configured value on a standard port, 1.5 A on a charging downstream port, and on every other port (dedicated chargers, Type-C current,
++ * PD contracts) the configured value or, with none configured, what the port advertises up to 3 A. */
+ #ifndef SHENG_BATTMGR_H
+ #define SHENG_BATTMGR_H
+ #include <stdint.h>
+@@ -47,10 +48,11 @@ typedef struct {
+     uint32_t cycles_done, responses, notifications, errors, timeouts, ignored;
+     uint32_t refresh_wanted;      /* a notification asked for a new cycle while one ran */
+     int last_timeout;             /* the field the last timeout skipped, -1 none */
+-    /* the input current limit on a computer's port: what a standard port (SDP) gets, 0 to leave the firmware's; the port type the
+-     * tries count for; the value due to be sent, the one in flight, tries for this port type, sets the firmware took, the last result
+-     * (the firmware's, or -60 timed out) */
++    /* the input current limit on a computer's port: what a standard port (SDP) gets, what other ports (dedicated chargers, Type-C
++     * current, PD contracts) get, 0 to leave the firmware's; the port type the tries count for; the value due to be sent, the one in
++     * flight, tries for this port type, sets the firmware took, the last result (the firmware's, or -60 timed out) */
+     uint32_t sdp_limit_ua;
++    uint32_t pd_limit_ua;         /* every port that is not SDP or CDP: dedicated chargers, Type-C current, PD contracts */
+     int32_t limit_port;
+     uint32_t limit_due, limit_in_flight, limit_tries, limit_sets;
+     int32_t limit_result;
+diff --git a/package/tests/battmgr_host.c b/package/tests/battmgr_host.c
+index c6fba55..3c5f45a 100644
+--- a/package/tests/battmgr_host.c
++++ b/package/tests/battmgr_host.c
+@@ -329,12 +329,62 @@ int main(void)
+     sheng_battmgr_refresh(&b, 0);
+     run_cycle(&b);
+     CHECK(!b.limit_due);
++    /* A limit configured for the other port types (boot argument usb-pd-ma): a dedicated charger and a PD contract both ask for it. */
++    sheng_battmgr_init(&b);
++    b.pd_limit_ua = 2000000;
++    usb[0] = 1; usb[6] = 2; usb[7] = 2; usb[5] = 1500000; usb_set_count = 0; usb_set_result = 0;
++    sheng_battmgr_refresh(&b, 1);
++    run_cycle(&b);
++    CHECK(b.limit_due == 2000000 && b.limit_tries == 0);
++    CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == SHENG_BATTMGR_OP_USB_SET && le32(request + 16) == 5);
++    CHECK(le32(request + 20) == 2000000);
++    answer(request, reply);
++    CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer && b.limit_sets == 1 && b.limit_result == 0);
++    run_cycle(&b);
++    CHECK(usb_set_count == 1 && b.value[BmUsbLimit] == 2000000 && !b.limit_due);
++    usb[6] = 8; usb[7] = 8; usb[5] = 1000000;  /* a PPS PD contract asks afresh */
++    sheng_battmgr_refresh(&b, 0);
++    run_cycle(&b);
++    CHECK(b.limit_due == 2000000 && b.limit_tries == 0);
+     sheng_battmgr_init(&b);
+     b.sdp_limit_ua = 0;
+     usb[7] = 1; usb[6] = 1; usb[5] = 100000;
+     sheng_battmgr_refresh(&b, 1);
+     run_cycle(&b);
+     CHECK(!b.limit_due && sheng_battmgr_next(&b, request) == 0);
++    /* With no limit configured, a port's advertised maximum is asked for, up to 3 A. */
++    sheng_battmgr_init(&b);
++    usb[0] = 1; usb[6] = 2; usb[7] = 2; usb[4] = 2000000; usb[5] = 500000; usb_set_count = 0; usb_set_result = 0;
++    sheng_battmgr_refresh(&b, 1);
++    run_cycle(&b);
++    CHECK(b.limit_due == 2000000 && b.limit_tries == 0);
++    CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == SHENG_BATTMGR_OP_USB_SET && le32(request + 20) == 2000000);
++    answer(request, reply);
++    CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer && b.limit_sets == 1 && !b.limit_result);
++    run_cycle(&b);  /* reads the limit back */
++    CHECK(b.value[BmUsbLimit] == 2000000 && !b.limit_due);
++    usb[4] = 5000000;  /* more than a USB port can carry is capped at 3 A */
++    sheng_battmgr_refresh(&b, 0);
++    run_cycle(&b);
++    CHECK(b.limit_due == 3000000);
++    usb[4] = 0;
++    sheng_battmgr_refresh(&b, 0);
++    run_cycle(&b);
++    CHECK(!b.limit_due);  /* nothing advertised, nothing to ask for */
++
++    /* A charger that reports "not charging" while the battery takes current is charging; at full a trickle is not. */
++    sheng_battmgr_init(&b);
++    usb[0] = 1; usb[6] = 6; usb[7] = 6;
++    battery[0] = 3; battery[9] = -1200000; battery[4] = 5000;
++    sheng_battmgr_refresh(&b, 0);
++    run_cycle(&b);
++    sheng_battmgr_snapshot(&b, &s);
++    CHECK(s.external && s.charging && !s.fully_charged && s.current_ma == 1200);
++    battery[0] = 4;
++    sheng_battmgr_refresh(&b, 0);
++    run_cycle(&b);
++    sheng_battmgr_snapshot(&b, &s);
++    CHECK(s.external && !s.charging && s.fully_charged);
+ 
+     /* Stale/default BmPowerMax (33 W) on CDP or unverified DCP does not override measured V*I; verified PD uses BmPowerMax. */
+     board_answers = 1;
+diff --git a/porting.toml b/porting.toml
+index 92c1e22..886ffa2 100644
+--- a/porting.toml
++++ b/porting.toml
+@@ -915,9 +915,9 @@ status = "implemented"
+ components = ["AppleKeyStoreState"]
+ paths = ["package/ShengSleep.*", "package/tests/sheng_sleep_host.c", "scripts/check-sheng-sleep-host.py", "package/*Battery*", "package/*Battmgr*", "package/*Power*", "package/*PlatformPower*", "package/QcomQmp*", "package/QcomRpmh*", "package/QcomScm.h", "scripts/*power*", "scripts/*battery*", "scripts/*pmgr*", "package/ThermalProbe.*", "package/ThermalLevel.*", "package/tests/thermallevel_host.c", "package/BoardClock.*", "package/tests/thermal_host.c", "package/tests/boardclock_host.c", "package/tests/battmgr_host.c", "package/*ChargeAuth*", "scripts/check-charger-auth-host.py", "scripts/charge-sheng-linux.py", "package/linux-log/charge.cpp", "scripts/build-linux-charge.py", "scripts/prepare-linux-charge-reader.py", "scripts/run-sheng-charge-test.py", "scripts/read-sheng-log.py"]
+ inputs = ["Board PMGR integration, clocks/regulators and per-peripheral power requirements.", "ADSP battery manager: PMIC GLINK owner 32778 on PMIC_RTR_ADSP_APPS; board properties use opcode 0x50; fuel gauges 0x8a/0x8b and 0xa6/0xa7."]
+-configuration = ["CONFIG_XNU_SHENG_PMGR=y; pmgr=2 selects the board integration.", "AppleKeyStoreState is selected with the OS event integration.", "adsp=2 publishes the battery as an IOPMPowerSource; battery=0 leaves it off.", "usb-sdp-ma sets the input limit on a standard computer port (default 900; 0 keeps the firmware limit).", "cpufreq=4 scales the CPU domains with load (cpufreq-min sets a floor in MHz); cpufreq=3 fixes the highest non-turbo level.", "gpu-dcvs=1 scales the GPU clock with its busy time (gpu-dcvs-min sets the floor level, default 3); gpu-perf fixes a level instead."]
++configuration = ["CONFIG_XNU_SHENG_PMGR=y; pmgr=2 selects the board integration.", "AppleKeyStoreState is selected with the OS event integration.", "adsp=2 publishes the battery as an IOPMPowerSource; battery=0 leaves it off.", "usb-sdp-ma sets the input limit on a standard computer port (default 900; 0 keeps the firmware limit); usb-pd-ma sets it on every other port type, including a dedicated charging port (default 0 keeps the firmware limit).", "cpufreq=4 scales the CPU domains with load (cpufreq-min sets a floor in MHz); cpufreq=3 fixes the highest non-turbo level.", "gpu-dcvs=1 scales the GPU clock with its busy time (gpu-dcvs-min sets the floor level, default 3); gpu-perf fixes a level instead."]
+ procedure = ["Document each clock, regulator and firmware-owned state before enabling power transitions.", "Check battery units and update behavior separately from suspend/resume and peripheral power.", "Read the [battery], [battery-raw] and [charger] log lines with scripts/read-sheng-log.py."]
+-findings = ["The macOS source-storage startup registers a PSCI SMC halt/restart callback only when PE_halt_restart is unowned. SYSTEM_OFF and SYSTEM_RESET availability is queried before registration; panic notifications do not trigger either operation. Unsupported or returned firmware calls report failure. Device power transitions remain pending validation.", "The macOS 27.3 PC-USB capture reported battery 97 percent, 4865 mV and 1109 mA at the input, with gauge authentication bits 3.", "AdapterDetails selects USB property 7 for the adapter family, the port maximum for advertised current and BmPowerMax for adapter wattage.", "run-sheng-charge-test.py boots the reader in RAM, starts authentication in an independent session with SIGHUP ignored, retrieves charger and kernel logs after USB reconnects and confirms fastboot within a 270 s host limit. The original 300 s reader return timer remains active.", "The Linux 7.3.4 charge reader packages a static aarch64 sheng-charge executable, ADSP firmware and the qcom_battmgr dependency closure. sheng-charge-setup loads the modules after the reader starts its 300 s rebootbl timer. The tool discovers the pmic_glink.power-supply auxiliary xiaomi sysfs directory, waits up to 30 s for a successful service response, reads the qcom-battmgr-usb and qcom-battmgr-bat supplies and runs the same ShengChargeAuth.c authentication state machine as macOS.", "ShengChargeAuth.c is shared by macOS and the Linux sysfs tool. It authenticates both gauges with HMAC-SHA256, then a Xiaomi adapter with SVID 0x2717 and valid PDO2. Authentication runs once per PD attachment, with bounded retries and serialized 24-, 32- and 52-byte battery-manager requests.", "The DSP owns PD/PPS contracts, charge pumps, current limits and thermal regulation. log-power=1 records authentication, PD state and both charge pumps. The Linux tool captures the same properties and runs the shared state machine with --authenticate.", "Host checks against an independent CommonCrypto peer passed for gauge and adapter authentication, reconnects, mismatched replies, digest lengths and timeouts. PD/PPS/MiPPS power measurement uses the physical charger and cable.", "Cover state uses Xiaomi board SET opcode 0x51, property 0xe4, and one outstanding battery-manager request. The queue coalesces state changes, retries failed writes at most three times per refresh cycle and replays the latest state after GLINK loss, including a coalesced down/up event. The keyboard thread performs no PMIC I/O.", "Failed status or USB-online reads retain the last successful charger values while latest-read validity records the error. Unknown charger fields do not publish a disconnect or a stopped charge. A successful zero online reading still publishes a disconnect.", "After a pause the GPU returns to the governor's floor (348 MHz) and the wake boost raises it at the first busy window; [gpu dcvs] boosts wake= and [gpu dcvs why] rests= count both.", "package/GpuPowerProbe.cpp keeps every row the GPU power-up sets in order (native_gpu_row_log) with its stage, so a power-up that stops shows the step it stopped at.", "thermal-level=1 publishes the service thermalmonitord reads its pressure level from (key mTPL, read once a second); the level follows the CPU and GPU trip points of the device tree with hysteresis and is nominal for an unreadable sensor. Not yet run on hardware.", "thermal=1 adds [thermal] rows: the three TSENS controllers' sensors and, per CPU frequency domain, the temperature of the samples in which the firmware limited a busy domain (thermal-ms sets the period). board-clock=<bits> runs the calendar from the PMK8550 counter plus the offset at 0xbc of the second SDAM: 1 measures, 2 starts the calendar from it, 4 stores it when the system sets the time. Not yet run on hardware.", "At rest under macOS two things kept the load up with nobody using the tablet: the GPU governor boosted to the top level about once a second, and the touch thread read every frame of the touch controller after the first touch. The governor now needs an 80 ms rest before it calls the GPU idle, and the touch thread returns the controller to doze after three seconds without a finger. Both are confirmed on hardware.", "Under this kernel the charger firmware reports no USB input (online 0, 6 to 44 mV) although the bootloader charges on the same cable; the cause is not known. With log-power=1 the boot log shows the charger PMIC's own registers, and ucsi-delay=<seconds> holds the first UCSI command back for the diagnosis.", "The ADSP firmware runs charging and PD/PPS negotiation without host requests.", "Battery properties after 11 are shifted by one: charge current 12, temperature 13, charge counter 15, cycles 16, design 17, full 18, time to full 20, time to empty 21.", "Charge is the sum of both fuel gauges' remaining over full capacity. Battery current is reported discharge-positive.", "USB property 6 reads SDP on every port. Property 7 carries the adapter type (6 PD, 8 PD PPS).", "A PPS adapter gets a 3 A input limit at about 8.7 V; the battery charges at the 2000 mA charge current with the charge pump off.", "A Mac USB-C port negotiates PD 5 V with a 1.2 A input limit: about 1.1 A in, and the battery gains 0.25 to 0.4 A on the desktop.", "Power policy belongs to the board even when controller operations are shared.", "The GPU power probe hands the ring its register window without a GMU fence callback: only the GPU service checks fenced WPTR writes.", "The CPU governor reads each CPU idle time through patches/xnu/zzye-sheng-cpu-idle.patch. Domain 0, the E cluster, scales with load like the other domains.", "The GPU governor reads the GMU XO busy counter and votes over HFI with the level bandwidth.", "A touch holds the P CPU domains and the GPU at their top level for cpufreq-boost-ms and gpu-dcvs-boost-ms (1000) after the last report. GPU submits in 2 of 4 windows keep every CPU domain at 60 percent of its top for 300 ms. A fence waiter sleeps up to gpu-pause-us (1000) and the fence interrupt wakes it.", "The existing xnu-12377 migration uses kernel_target.TRIPLE and DEPLOYMENT for platform-power binding assembly and the deployment audit instead of a fixed iOS 17 target. This compilation-target change does not provide new 23F84 power or charging device evidence.", "GpuPowerProbe retries AHB-fenced context-switch writes for up to 2 ms while keepalive is held. The governor records accepted frequency votes and, with gpu-perf=1 and diagnostic export enabled, samples 19 A7XX BR counters approximately every 32 ms with selector, reset and preemption validity.", "package/WcnPower.h keeps independent Wi-Fi and Bluetooth votes over the six shared WCN supplies; the last owner releases them. scripts/check-wcn-power.py covers both startup orders, independent release, repeated votes and failed transitions.", "ShengBattery routes GLINK owner 32779 to the UCSI client and passes the charger's USB online value to QcomDwc3.", "Charging authentication and battery reads share the serialized battery-manager request queue; reconnects retire earlier replies.", "Every platform-sleep preparation clears the lid interrupt status. SIGP recovery requires cpu_running so a core being taken down retains its shutdown signal state.", "ShengBattmgr and ShengBattery fix non-PD wattage reporting and dual-gauge raw capacity scaling, and publish AppleRawExternalConnected so macOS powerd updates charge percentage while charging (PR #147).", "Preserved GPU power management and clock rails in package/GpuPowerProbe.cpp while attaching AGXAccelerator to NativeAdrenoGpu."]
++findings = ["The macOS source-storage startup registers a PSCI SMC halt/restart callback only when PE_halt_restart is unowned. SYSTEM_OFF and SYSTEM_RESET availability is queried before registration; panic notifications do not trigger either operation. Unsupported or returned firmware calls report failure. Device power transitions remain pending validation.", "The macOS 27.3 PC-USB capture reported battery 97 percent, 4865 mV and 1109 mA at the input, with gauge authentication bits 3.", "AdapterDetails selects USB property 7 for the adapter family, the port maximum for advertised current and BmPowerMax for adapter wattage.", "run-sheng-charge-test.py boots the reader in RAM, starts authentication in an independent session with SIGHUP ignored, retrieves charger and kernel logs after USB reconnects and confirms fastboot within a 270 s host limit. The original 300 s reader return timer remains active.", "The Linux 7.3.4 charge reader packages a static aarch64 sheng-charge executable, ADSP firmware and the qcom_battmgr dependency closure. sheng-charge-setup loads the modules after the reader starts its 300 s rebootbl timer. The tool discovers the pmic_glink.power-supply auxiliary xiaomi sysfs directory, waits up to 30 s for a successful service response, reads the qcom-battmgr-usb and qcom-battmgr-bat supplies and runs the same ShengChargeAuth.c authentication state machine as macOS.", "ShengChargeAuth.c is shared by macOS and the Linux sysfs tool. It authenticates both gauges with HMAC-SHA256, then a Xiaomi adapter with SVID 0x2717 and valid PDO2. Authentication runs once per PD attachment, with bounded retries and serialized 24-, 32- and 52-byte battery-manager requests.", "The DSP owns PD/PPS contracts, charge pumps, current limits and thermal regulation. log-power=1 records authentication, PD state and both charge pumps. The Linux tool captures the same properties and runs the shared state machine with --authenticate.", "Host checks against an independent CommonCrypto peer passed for gauge and adapter authentication, reconnects, mismatched replies, digest lengths and timeouts. PD/PPS/MiPPS power measurement uses the physical charger and cable.", "Cover state uses Xiaomi board SET opcode 0x51, property 0xe4, and one outstanding battery-manager request. The queue coalesces state changes, retries failed writes at most three times per refresh cycle and replays the latest state after GLINK loss, including a coalesced down/up event. The keyboard thread performs no PMIC I/O.", "Failed status or USB-online reads retain the last successful charger values while latest-read validity records the error. Unknown charger fields do not publish a disconnect or a stopped charge. A successful zero online reading still publishes a disconnect.", "After a pause the GPU returns to the governor's floor (348 MHz) and the wake boost raises it at the first busy window; [gpu dcvs] boosts wake= and [gpu dcvs why] rests= count both.", "package/GpuPowerProbe.cpp keeps every row the GPU power-up sets in order (native_gpu_row_log) with its stage, so a power-up that stops shows the step it stopped at.", "thermal-level=1 publishes the service thermalmonitord reads its pressure level from (key mTPL, read once a second); the level follows the CPU and GPU trip points of the device tree with hysteresis and is nominal for an unreadable sensor. Not yet run on hardware.", "thermal=1 adds [thermal] rows: the three TSENS controllers' sensors and, per CPU frequency domain, the temperature of the samples in which the firmware limited a busy domain (thermal-ms sets the period). board-clock=<bits> runs the calendar from the PMK8550 counter plus the offset at 0xbc of the second SDAM: 1 measures, 2 starts the calendar from it, 4 stores it when the system sets the time. Not yet run on hardware.", "At rest under macOS two things kept the load up with nobody using the tablet: the GPU governor boosted to the top level about once a second, and the touch thread read every frame of the touch controller after the first touch. The governor now needs an 80 ms rest before it calls the GPU idle, and the touch thread returns the controller to doze after three seconds without a finger. Both are confirmed on hardware.", "Under this kernel the charger firmware reports no USB input (online 0, 6 to 44 mV) although the bootloader charges on the same cable; the cause is not known. With log-power=1 the boot log shows the charger PMIC's own registers, and ucsi-delay=<seconds> holds the first UCSI command back for the diagnosis.", "The ADSP firmware runs charging and PD/PPS negotiation without host requests.", "Battery properties after 11 are shifted by one: charge current 12, temperature 13, charge counter 15, cycles 16, design 17, full 18, time to full 20, time to empty 21.", "Charge is the sum of both fuel gauges' remaining over full capacity. Battery current is reported discharge-positive.", "USB property 6 reads SDP on every port. Property 7 carries the adapter type (6 PD, 8 PD PPS).", "A PPS adapter gets a 3 A input limit at about 8.7 V; the battery charges at the 2000 mA charge current with the charge pump off.", "A Mac USB-C port negotiates PD 5 V with a 1.2 A input limit: about 1.1 A in, and the battery gains 0.25 to 0.4 A on the desktop.", "Power policy belongs to the board even when controller operations are shared.", "The GPU power probe hands the ring its register window without a GMU fence callback: only the GPU service checks fenced WPTR writes.", "The CPU governor reads each CPU idle time through patches/xnu/zzye-sheng-cpu-idle.patch. Domain 0, the E cluster, scales with load like the other domains.", "The GPU governor reads the GMU XO busy counter and votes over HFI with the level bandwidth.", "A touch holds the P CPU domains and the GPU at their top level for cpufreq-boost-ms and gpu-dcvs-boost-ms (1000) after the last report. GPU submits in 2 of 4 windows keep every CPU domain at 60 percent of its top for 300 ms. A fence waiter sleeps up to gpu-pause-us (1000) and the fence interrupt wakes it.", "The existing xnu-12377 migration uses kernel_target.TRIPLE and DEPLOYMENT for platform-power binding assembly and the deployment audit instead of a fixed iOS 17 target. This compilation-target change does not provide new 23F84 power or charging device evidence.", "GpuPowerProbe retries AHB-fenced context-switch writes for up to 2 ms while keepalive is held. The governor records accepted frequency votes and, with gpu-perf=1 and diagnostic export enabled, samples 19 A7XX BR counters approximately every 32 ms with selector, reset and preemption validity.", "package/WcnPower.h keeps independent Wi-Fi and Bluetooth votes over the six shared WCN supplies; the last owner releases them. scripts/check-wcn-power.py covers both startup orders, independent release, repeated votes and failed transitions.", "ShengBattery routes GLINK owner 32779 to the UCSI client and passes the charger's USB online value to QcomDwc3.", "Charging authentication and battery reads share the serialized battery-manager request queue; reconnects retire earlier replies.", "Every platform-sleep preparation clears the lid interrupt status. SIGP recovery requires cpu_running so a core being taken down retains its shutdown signal state.", "ShengBattmgr and ShengBattery fix non-PD wattage reporting and dual-gauge raw capacity scaling, and publish AppleRawExternalConnected so macOS powerd updates charge percentage while charging (PR #147).", "Before this change the input current limit was only requested on a standard port (SDP) and a charging downstream port (CDP): a dedicated charging port, Type-C current and a PD contract never received a USB_SET, so the firmware kept its own 1.5 A limit. usb-pd-ma sets the limit for those port types; a change of port type resets the three-try count.", "With no usb-pd-ma configured, the other port types ask for the port's advertised maximum current (USB property 4), capped at 3 A, which is the contract a USB device stack takes once the port configured it. A port that advertises nothing receives no set.", "The charging flag follows the current, not only the status: an external adapter whose status is not full and whose battery current is positive counts as charging, which covers a PD supply that reports \"not charging\" while the battery still takes current. At full charge a trickle does not count.", "AdapterDetails publishes AdapterAuthenticated (0 or 1) as a plain string key once either fuel gauge reports the adapter authentication, because IOPM.h has no key for it.", "Preserved GPU power management and clock rails in package/GpuPowerProbe.cpp while attaching AGXAccelerator to NativeAdrenoGpu."]
+ completion = ["Declared power controls and battery readings match observations; each claimed sleep/resume transition restores its dependent peripherals."]
+ limits = ["Charge current stays at 2 A without fuel gauge and adapter authentication.", "A low-battery shutdown panics in vnode_rele_ext during unmount.", "Per-peripheral controls and battery publication have separate coverage from system suspend.", "The GPU governor changes level several times a second and spends most busy time at 680 MHz; its effect on frame times is not measured."]
+ next_action = ["Measure PD/PPS and MiPPS input power, both charge pumps and battery temperature with the physical adapter and cable; compare the matching Linux and macOS captures."]
+@@ -972,6 +972,12 @@ command = "python3 scripts/check-battery-host.py"
+ revision = "e0fbcadbb6f26ff232703e6bb1bfc18bfbb2ffb9"
+ result = "PASS battery manager: 6785 checks under ASan and UBSan, including keyboard state coalescing, changes during an outstanding request, uncertain writes after timeout, bounded retries, replay after reinitialization and retained charger readings across errors and timeouts."
+ 
++[[area.evidence]]
++kind = "host"
++reference = "scripts/check-battery-host.py"
++command = "python3 scripts/check-battery-host.py"
++result = "PASS battery manager: 8519 checks under ASan and UBSan, adding the usb-pd-ma path and the advertised-maximum fallback: a dedicated charging port and a PD contract ask for the configured limit, a port with none configured asks for its advertised maximum up to 3 A (2 A requested, 5 A capped, nothing advertised sends nothing), the firmware's answer is read back, a change of port type resets the try count, and a PD supply that reports \"not charging\" while the battery takes current is published as charging while a full battery's trickle is not."
++
+ [[area.evidence]]
+ kind = "host"
+ reference = "https://github.com/rponeawa/UniXNU-sheng/blob/d4f97b86b7bcf239f03ab9fe34bfb1f295901400/reports/sheng-macos27-source-lab.json"
