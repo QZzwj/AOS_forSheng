@@ -195,6 +195,24 @@ jobs:
           git -C UniXNU/drivers/GopFramebuffer diff --stat
           git -C UniXNU-sheng diff --stat
 
+      - name: Apply the timed present patch
+        run: |
+          set -euo pipefail
+          # NativeTimedPresent / NativeLegacyDisplay: escape the macOS 27.3 IOMFBDisplay 2-frame
+          # latch-up (free_pages==1 stamps nextFrameEnd + 0.875*P, trapping 120 Hz at 60 Hz), estimate
+          # the panel period from a 64-frame span instead of a fixed 2*period phase age, and report
+          # every completed swap through the family's relbufinfo_notify_dispatch (SupportRelbufInfoCb).
+          P="$GITHUB_WORKSPACE/builder/.github/patches/gop-pr14-timed-present.patch"
+          git -C UniXNU/drivers/GopFramebuffer apply --check "$P"
+          git -C UniXNU/drivers/GopFramebuffer apply "$P"
+          # The dispatch is a family export: bind it by name in the device's board ABI so the driver
+          # links against the real symbol instead of an undefined stub.
+          B="$GITHUB_WORKSPACE/builder/.github/patches/legacy-relbufinfo-bind.patch"
+          git -C UniXNU-sheng apply --check "$B"
+          git -C UniXNU-sheng apply "$B"
+          git -C UniXNU/drivers/GopFramebuffer diff --stat
+          git -C UniXNU-sheng diff --stat
+
       - name: Apply the video delivery patch
         run: |
           set -euo pipefail
