@@ -1,0 +1,45 @@
+name: extract-boot
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Run ID that produced sheng-macos27-images
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Download the images artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          gh run download "${{ inputs.run_id }}" -R "${{ github.repository }}" -n sheng-macos27-images -D dist
+          find dist -maxdepth 3 -type f -printf '%s %p\n' | sort -nr | head -20
+
+      - name: Publish boot assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          BOOT=$(find dist -name boot.img -type f | head -1)
+          test -n "$BOOT"
+          TAG="boot-${{ inputs.run_id }}"
+          gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1 || \
+            gh release create "$TAG" -R "${{ github.repository }}" \
+              -t "boot for run ${{ inputs.run_id }}" -n "boot.img extracted from run ${{ inputs.run_id }}."
+          gh release upload "$TAG" "$BOOT" -R "${{ github.repository }}" --clobber
+          for f in SHA256SUMS build-info.json; do
+            P=$(find dist -name "$f" -type f | head -1)
+            if [ -n "$P" ]; then gh release upload "$TAG" "$P" -R "${{ github.repository }}" --clobber; fi
+          done
+          echo "https://github.com/${{ github.repository }}/releases/download/$TAG/boot.img" >> "$GITHUB_STEP_SUMMARY"
