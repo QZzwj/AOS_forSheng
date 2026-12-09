@@ -1,0 +1,24 @@
+diff --git a/scripts/gen-board-abi.py b/scripts/gen-board-abi.py
+index 6afff95..f48986c 100644
+--- a/scripts/gen-board-abi.py
++++ b/scripts/gen-board-abi.py
+@@ -334,6 +334,7 @@ def legacy_fixture(kc, oracle, reference, build):
+                '_native_legacy_vsync_notify': (entry, '__ZN25IOMobileFramebufferLegacy26swap_notify_dispatch_gatedEyyy'),
+                '_native_legacy_set_refresh_properties': (entry, '__ZN25IOMobileFramebufferLegacy27setDisplayRefreshPropertiesEv'),
+                '_native_legacy_swap_info_dispatch': (entry, '__ZN25IOMobileFramebufferLegacy31swap_info_notify_dispatch_gatedEPNS_12SwapInfoBlobE'),
++               '_native_legacy_relbufinfo_notify_dispatch': (entry, '__ZN25IOMobileFramebufferLegacy26relbufinfo_notify_dispatchEjyy'),
+                # The display's timing and color elements (macOS reads its modes from them): IOAVFamily's constructors.
+                '_native_legacy_ioav_timing': ('com.apple.iokit.IOAVFamily', IOAV_TIMING),
+                '_native_legacy_ioav_timing_colors': ('com.apple.iokit.IOAVFamily', IOAV_TIMING_COLORS),
+diff --git a/scripts/legacy-display-26C5035r.json b/scripts/legacy-display-26C5035r.json
+index 9c9c28a..c31003c 100644
+--- a/scripts/legacy-display-26C5035r.json
++++ b/scripts/legacy-display-26C5035r.json
+@@ -2016,6 +2016,7 @@
+   "_native_legacy_vsync_notify": "0xfffffe000ac2e678",
+   "_native_legacy_set_refresh_properties": "0xfffffe000ac329d0",
+   "_native_legacy_swap_info_dispatch": "0xfffffe000ac2e8a0",
++  "_native_legacy_relbufinfo_notify_dispatch": "0xfffffe000ac2e780",
+   "_native_legacy_ioav_timing": "0xfffffe000a7e8d68",
+   "_native_legacy_ioav_timing_colors": "0xfffffe000a7ea2ac",
+   "_native_legacy_ioav_color": "0xfffffe000a7e80c0",
