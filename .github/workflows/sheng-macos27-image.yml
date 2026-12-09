@@ -213,6 +213,21 @@ jobs:
           git -C UniXNU/drivers/GopFramebuffer diff --stat
           git -C UniXNU-sheng diff --stat
 
+      - name: Apply the refresh range and forward pin patch
+        run: |
+          set -euo pipefail
+          # NativeLegacyDisplay: vsync-fixed=1 keeps the family's 24..vsync Hz interval range instead
+          # of collapsing it to a single rate (a collapsed range makes the render server skip the
+          # vsync client and fall back to its 60 Hz timer, which lost the desktop's 120 Hz), and a
+          # snapshot pin no longer cancels the whole forward: the pinned root is excluded from the
+          # copy set as skip2 while every other root still receives the completed frame (skipping the
+          # forward left the others stale and the moving software keyboard smeared over an old frame).
+          # Depends on the layered scanout patch, which introduces forwardFrame/forwardDirectFrame.
+          R="$GITHUB_WORKSPACE/builder/.github/patches/gop-refresh-range-forward-pin.patch"
+          git -C UniXNU/drivers/GopFramebuffer apply --check "$R"
+          git -C UniXNU/drivers/GopFramebuffer apply "$R"
+          git -C UniXNU/drivers/GopFramebuffer diff --stat
+
       - name: Apply the video delivery patch
         run: |
           set -euo pipefail
