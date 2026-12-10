@@ -4,9 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       run_id:
-        description: Run ID that produced sheng-macos27-images
+        description: Run ID that produced the images artifact
         required: true
         type: string
+      artifact:
+        description: Name of the images artifact in that run
+        required: false
+        type: string
+        default: sheng-macos27-images
 
 permissions:
   contents: write
@@ -23,7 +28,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          gh run download "${{ inputs.run_id }}" -R "${{ github.repository }}" -n sheng-macos27-images -D dist
+          gh run download "${{ inputs.run_id }}" -R "${{ github.repository }}" -n "${{ inputs.artifact }}" -D dist
           find dist -maxdepth 3 -type f -printf '%s %p\n' | sort -nr | head -20
 
       - name: Publish boot assets
