@@ -559,6 +559,24 @@ jobs:
           print('emitter.cpp: two try/catch sites guarded with __EXCEPTIONS')
           PY
 
+      # PR #69 made the runtime's single-sample default opt-out on every chip and left the
+      # offline AIR precompiler on different flag defaults. On the masked login path the two
+      # sides disagree, 308 precompiled seeds miss (seed=0) and each process cold-compiles;
+      # on A740 the runtime also enters the unverified 2x/4x MSAA route. Mirror the fix the
+      # 12 GiB line already verified: chip-aware single-sample on both sides (A740 keeps 1x,
+      # A750 keeps native MSAA) and Tier2 argument buffers on by default on both sides.
+      # Keep this anchored to the pinned e6fc4808 tree; git apply --check fails if it drifts.
+      - name: Align the A740 AIR flags with the precompiler
+        if: inputs.gpu_backend == 'native'
+        working-directory: UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/NativeMetal
+        run: |
+          set -euo pipefail
+          git apply --check "$GITHUB_WORKSPACE/.github/patches/native-metal-a740-air-flags.patch"
+          git apply "$GITHUB_WORKSPACE/.github/patches/native-metal-a740-air-flags.patch"
+          grep -q 'nm_v2_single_sample_enabled(uint32_t chipId)' objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+          grep -q 'precompile_single_sample_enabled(uint32_t chip_id)' cpp/air-to-nir/tools/nm_air_precompile.cpp
+          echo 'NativeMetal: A740 single-sample default and AIR precompile flags aligned'
+
       - name: Build the images
         id: build-images
         run: |

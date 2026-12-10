@@ -1,0 +1,184 @@
+diff --git a/cpp/air-to-nir/tools/nm_air_precompile.cpp b/cpp/air-to-nir/tools/nm_air_precompile.cpp
+index 62c11e6..911c0d1 100644
+--- a/cpp/air-to-nir/tools/nm_air_precompile.cpp
++++ b/cpp/air-to-nir/tools/nm_air_precompile.cpp
+@@ -22,14 +22,20 @@ constexpr uint32_t kPrecompileSemanticFlagsMask =
+     NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4 |
+     NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF;
+ 
+-bool precompile_single_sample_enabled() {
++// Must mirror the runtime's chip-aware default in NativeAdrenoMetalV2.mm, otherwise the
++// precompiled keys miss (seed=0) and the OS cold-compiles every shader at login.
++bool precompile_single_sample_enabled(uint32_t chip_id) {
+     const char *env = std::getenv("NATIVE_METAL_SINGLE_SAMPLE");
+-    return !(env && std::strcmp(env, "0") == 0);
++    if (env && env[0] != '\0') {
++        return std::strcmp(env, "0") != 0;
++    }
++    return chip_id != NM_AIR_CHIP_ADRENO_750;
+ }
+ 
++// Default ON to match the runtime (every emulated device reports Tier2 argument buffers).
+ bool precompile_tier2_argbuf_enabled() {
+     const char *env = std::getenv("NATIVE_METAL_TIER2_ARGBUF");
+-    return (env && env[0] != '\0' && env[0] != '0');
++    return !(env && env[0] != '\0' && std::strcmp(env, "0") == 0);
+ }
+ 
+ bool read_file(const char *path, std::vector<uint8_t> &out) {
+@@ -472,7 +478,7 @@ int main(int argc, char **argv) {
+         if (fs_desc_set_1 && fns[i].stage == NM_AIR_STAGE_FRAGMENT) {
+             req.flags |= NM_AIR_FLAG_FS_DESC_SET_1;
+         }
+-        if (precompile_single_sample_enabled()) {
++        if (precompile_single_sample_enabled(chip_id)) {
+             req.flags |= NM_AIR_FLAG_SINGLE_SAMPLE;
+         }
+         if (precompile_tier2_argbuf_enabled()) {
+@@ -538,7 +544,7 @@ int main(int argc, char **argv) {
+         if (me.has_flags) {
+             req_flags = me.flags & kPrecompileSemanticFlagsMask;
+         }
+-        if (precompile_single_sample_enabled()) {
++        if (precompile_single_sample_enabled(chip_id)) {
+             req_flags |= NM_AIR_FLAG_SINGLE_SAMPLE;
+             req_flags &= ~(NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4);
+         }
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 830255f..e6e36c6 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -937,16 +937,22 @@ static inline BOOL nm_v2_disable_multi_draw(void) {
+     return sDisabled;
+ }
+ 
+-// R7 Fix 1: Opt-in NATIVE_METAL_SINGLE_SAMPLE=1 lowers 2x/4x MSAA backing/PSOs/passes to 1x.
+-// Default NO on OPD2404 / Adreno 750 so native 2x/4x MSAA, heap MSAA layouts, and MSAA texture
+-// copies preserve exact sample counts without single-sample lowering mismatches.
+-static inline BOOL nm_v2_single_sample_enabled(void) {
++// Chip-aware single-sample default, kept in sync with the offline AIR precompiler:
++// an explicit NATIVE_METAL_SINGLE_SAMPLE ("0" -> NO, anything else -> YES) always wins;
++// when unset, Adreno 740 (0x43050a01) and unknown chips default to YES so the masked
++// WindowServer paths stay on the verified single-sample route, while Adreno 750
++// (0x43051401) keeps its verified native 2x/4x MSAA path. Both sides must agree or the
++// precompiled AIR cache keys miss and every process cold-compiles at login.
++static inline BOOL nm_v2_single_sample_enabled(uint32_t chipId) {
+     const char *env = getenv("NATIVE_METAL_SINGLE_SAMPLE");
+-    return (env != nullptr && env[0] != '\0' && strcmp(env, "0") != 0) ? YES : NO;
++    if (env != nullptr && env[0] != '\0') {
++        return strcmp(env, "0") != 0 ? YES : NO;
++    }
++    return chipId == NM_ADRENO750_CHIP_ID ? NO : YES;
+ }
+-static inline NSUInteger nm_v2_effective_sample_count(NSUInteger requested) {
++static inline NSUInteger nm_v2_effective_sample_count(uint32_t chipId, NSUInteger requested) {
+     const NSUInteger s = requested ? requested : 1;
+-    return (nm_v2_single_sample_enabled() && s > 1) ? 1 : s;
++    return (nm_v2_single_sample_enabled(chipId) && s > 1) ? 1 : s;
+ }
+ 
+ static inline uint32_t nm_v2_map_sampler_addr(MTLSamplerAddressMode m) {
+@@ -8112,6 +8118,11 @@ static inline NMV2DeviceState *nm_v2_state(id device) {
+     return (NMV2DeviceState *)objc_getAssociatedObject(device, &kNMV2DeviceStateKey);
+ }
+ 
++static inline uint32_t nm_v2_chip_id_for_device(id device) {
++    NMV2DeviceState *st = nm_v2_state(device);
++    return (st && st->_devInfo.chip_id) ? (uint32_t)st->_devInfo.chip_id : 0u;
++}
++
+ static inline NmV2Device *nm_v2_dev_ptr(id device, NMV2BackendBox *box) {
+     if (box && box->_dev) return box->_dev;
+     NMV2DeviceState *st = nm_v2_state(device);
+@@ -13942,7 +13953,8 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+     if (!dev || !desc || desc.width == 0 || desc.height == 0 || _res.token_id == 0) return nil;
+     const NSUInteger reqSampleCount = desc.sampleCount ? desc.sampleCount : 1;
+     if (reqSampleCount != 1 && reqSampleCount != 2 && reqSampleCount != 4) return nil;
+-    const NSUInteger sampleCount = nm_v2_effective_sample_count(reqSampleCount);
++    const NSUInteger sampleCount =
++        nm_v2_effective_sample_count(nm_v2_chip_id_for_device(_device), reqSampleCount);
+     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
+     if (fmt == NM_FMT_NONE) return nil;
+     const NSUInteger mips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
+@@ -15742,16 +15754,19 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+             req.function_name = bundle.internNS(entrySym);
+         }
+         req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
+-        const BOOL singleSampleMode = nm_v2_single_sample_enabled();
++        const uint32_t chipId = st ? st->_devInfo.chip_id : 0u;
++        const BOOL singleSampleMode = nm_v2_single_sample_enabled(chipId);
+         if (singleSampleMode) {
+             req.flags |= NM_AIR_FLAG_SINGLE_SAMPLE;
+         }
+-        static const BOOL sTier2ArgbufEnv = []() {
++        // Default ON to match the offline precompiler: every emulated device reports
++        // MTLArgumentBuffersTier2, so the old device check effectively enabled it anyway.
++        // NATIVE_METAL_TIER2_ARGBUF=0 remains available as a debug opt-out on both sides.
++        static const BOOL sTier2ArgbufDisabled = []() {
+             const char *e = getenv("NATIVE_METAL_TIER2_ARGBUF");
+-            return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
++            return (e && e[0] != '\0' && e[0] == '0') ? YES : NO;
+         }();
+-        id<MTLDevice> airDev = fn->_device;
+-        if (sTier2ArgbufEnv || (airDev && [airDev argumentBuffersSupport] == MTLArgumentBuffersTier2)) {
++        if (!sTier2ArgbufDisabled) {
+             req.flags |= NM_AIR_FLAG_TIER2_ARGBUF;
+         }
+         if (fn->_functionType == MTLFunctionTypeFragment || forceFsDescSet1) {
+@@ -30545,7 +30560,8 @@ static inline Class nm_v2_device_superclass(void) {
+ - (NSUInteger)requiredLinearTextureBytesPerRowForDescriptor:(MTLTextureDescriptor *)desc {
+     if (!desc) return 256;
+     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
+-    const uint32_t samples = (uint32_t)nm_v2_effective_sample_count(desc.sampleCount);
++    const uint32_t samples =
++        (uint32_t)nm_v2_effective_sample_count(nm_v2_chip_id_for_device(self), desc.sampleCount);
+     return (NSUInteger)nm_v2_required_linear_bytes_per_row_msaa(fmt, (uint32_t)desc.width, samples);
+ }
+ - (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)descriptor
+@@ -30999,7 +31015,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+         nm_v2_log_nil_tex("newTextureWithDescriptor:", "unsupported_sample_count", desc, 0, 0);
+         return nil;
+     }
+-    const NSUInteger sampleCount = nm_v2_effective_sample_count(reqSampleCount);
++    const NSUInteger sampleCount = nm_v2_effective_sample_count(st->_devInfo.chip_id, reqSampleCount);
+ 
+     // Phase 3 Layer 3: Automatically enable Adreno 740 UBWC 4.0 lossless bandwidth compression
+     // for owned GPU-only MTLStorageModePrivate single-mip 1x 2D textures (width >= 16).
+@@ -31332,7 +31348,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+     // Phase 3 Layer 5: allow 1x/2x/4x MSAA; Contract 7 rejects unsupported sample counts (e.g. 3/8).
+     const NSUInteger reqSampleCount = desc.sampleCount ? desc.sampleCount : 1;
+     if (reqSampleCount != 1 && reqSampleCount != 2 && reqSampleCount != 4) return nil;
+-    const NSUInteger sampleCount = nm_v2_effective_sample_count(reqSampleCount);
++    const NSUInteger sampleCount = nm_v2_effective_sample_count(st->_devInfo.chip_id, reqSampleCount);
+     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
+     if (fmt == NM_FMT_NONE || (nm_v2_is_bc_format(fmt) != 0u && sampleCount > 1)) {
+         nm_v2_log_nil_tex("newLinearTextureWithDescriptor:", "unmapped_fmt", desc, fmt, 0);
+@@ -32290,7 +32306,8 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+     if (reqSampleCount != 1 && reqSampleCount != 2 && reqSampleCount != 4) {
+         return MTLSizeAndAlign{ 0, 4096u };
+     }
+-    const NSUInteger sampleCount = nm_v2_effective_sample_count(reqSampleCount);
++    const NSUInteger sampleCount =
++        nm_v2_effective_sample_count(nm_v2_chip_id_for_device(self), reqSampleCount);
+     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
+     if (fmt == NM_FMT_NONE) return MTLSizeAndAlign{ 0, 4096u };
+     const NSUInteger mips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
+@@ -35077,7 +35094,8 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+     }
+     if (!synthesizedEmptyDepthFs) {
+         const BOOL fsHasAirSource = fnHasAirSource(fsFn);
+-        const uint32_t pipelineSamples = (uint32_t)nm_v2_effective_sample_count(descriptor.rasterSampleCount);
++        const uint32_t pipelineSamples =
++            (uint32_t)nm_v2_effective_sample_count(st->_devInfo.chip_id, descriptor.rasterSampleCount);
+         const BOOL needSampleClone = (pipelineSamples == 2u || pipelineSamples == 4u);
+         if (((fsResolvedLinked.count > 0 && fsMissingLinked == 0) || needSampleClone) && fsHasAirSource) {
+             NMV2Function *specializedFs = nm_v2_clone_function_for_compile(fsFn);
+@@ -35426,7 +35444,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+         }
+         return nil;
+     }
+-    const uint32_t sampleCount = (uint32_t)nm_v2_effective_sample_count(reqSampleCount);
++    const uint32_t sampleCount = (uint32_t)nm_v2_effective_sample_count(st->_devInfo.chip_id, reqSampleCount);
+     BOOL logicOpEnabled = NO;
+     uint32_t logicOpCode = 3u; // Default COPY if logicOperation getter is unavailable
+     {
