@@ -79,7 +79,7 @@ jobs:
           Download through gh-proxy:
 
           \`\`\`
-          https://gh-proxy.com/https://github.com/${{ github.repository }}/releases/download/$TAG/boot.img
+          https://v4.gh-proxy.org/https://github.com/${{ github.repository }}/releases/download/$TAG/boot.img
           \`\`\`
           EOF
           )
