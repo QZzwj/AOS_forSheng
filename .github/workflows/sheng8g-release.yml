@@ -1,0 +1,88 @@
+name: sheng8g-release
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Run ID that produced sheng8g-macos27-images
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Download the images artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          gh run download "${{ inputs.run_id }}" -R "${{ github.repository }}" -n sheng8g-macos27-images -D dist
+          find dist -maxdepth 2 -type f -printf '%s %p\n' | sort -nr
+
+      - name: Prepare the published files
+        run: |
+          set -euo pipefail
+          cd dist
+          rm -f LOGIN.txt
+          jq 'if has("unique_chip_id") then .unique_chip_id = "redacted" else . end' build-info.json > build-info.json.tmp
+          mv build-info.json.tmp build-info.json
+          sha256sum -b boot.img payload.img kernel.macho data.dbr package.manifest.json build-info.json > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          RUN_ID="${{ inputs.run_id }}"
+          TAG="boot-$RUN_ID"
+          cd dist
+          group() {
+            local n="$1" out=""
+            while [ "${#n}" -gt 3 ]; do out=",${n: -3}$out"; n="${n:0:${#n}-3}"; done
+            printf '%s%s' "$n" "$out"
+          }
+          size() { group "$(stat -c %s "$1")"; }
+          BUILDER=$(jq -r .builder_head build-info.json)
+          CORE=$(jq -r .core_head build-info.json)
+          DEVICE=$(jq -r .device_head build-info.json)
+          UEFI=$(jq -r .uefi_head build-info.json)
+          BODY=$(cat <<EOF
+          macOS 27.3 images for run $RUN_ID (8 GiB \`sheng\` build, native Metal backend, layered scanout fix for the cursor-only panel).
+
+          Assets
+
+          | file | bytes |
+          | --- | --- |
+          | boot.img | $(size boot.img) |
+          | payload.img | $(size payload.img) |
+          | kernel.macho | $(size kernel.macho) |
+          | data.dbr | $(size data.dbr) |
+          | package.manifest.json | $(size package.manifest.json) |
+          | build-info.json | $(size build-info.json) |
+          | SHA256SUMS | $(size SHA256SUMS) |
+
+          - \`builder_head: $BUILDER\` (adds \`.github/patches/gop-scanout-layer-8g.patch\`), \`core_head: $CORE\`, \`device_head: $DEVICE\`, \`uefi_head: $UEFI\`.
+          - This build applies the layered scanout patch to \`drivers/GopFramebuffer\` on the pinned core: \`validateSwap()\` now accepts multi-layer swaps (root + cursor), selects the largest active root layer as scanout, retires overlay-only swaps, accepts 1/4x..4x scaled roots, and copy-forwards the completed frame into the other cached roots. The pin previously refused every root+cursor submission, so only the cursor reached the panel.
+          - \`gpu_backend: native\` (\`native-metal-v2\`, PAC audit 596 blr / 55 br / 50 jump-table preserved).
+          - \`SHA256SUMS\` in this release covers the files above; verify with \`shasum -a 256 -c SHA256SUMS\`.
+          - The lab credentials file from the artifact is intentionally not published.
+          - \`unique_chip_id\` in \`build-info.json\` is redacted; this changes its hash relative to the artifact copy.
+
+          Download through gh-proxy:
+
+          \`\`\`
+          https://v4.gh-proxy.org/https://github.com/${{ github.repository }}/releases/download/$TAG/boot.img
+          \`\`\`
+          EOF
+          )
+          gh release create "$TAG" -R "${{ github.repository }}" -t "boot for run $RUN_ID" -n "$BODY" \
+            boot.img payload.img kernel.macho data.dbr package.manifest.json build-info.json SHA256SUMS
+          echo "https://github.com/${{ github.repository }}/releases/download/$TAG/boot.img" >> "$GITHUB_STEP_SUMMARY"
