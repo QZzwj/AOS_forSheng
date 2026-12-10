@@ -489,6 +489,42 @@ jobs:
           submodules: false
           persist-credentials: false
 
+      # The fork's native builder compiles pm4-a740 with Switch release hardening
+      # (-fno-exceptions), and upstream emitter.cpp still has two try/catch sites.
+      # zus12873/NativeMetal build/pm4-allow-fno-exceptions (e73e76d47b66) guards them
+      # with __EXCEPTIONS, but that branch is 130 commits behind the pinned main, so apply
+      # only its emitter.cpp change here, anchored to the pinned tree with counts checked.
+      - name: Let the PM4 emitter build without exceptions
+        if: inputs.gpu_backend == 'native'
+        working-directory: UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/NativeMetal
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path('cpp/pm4-a740/src/emitter.cpp')
+          text = path.read_text(encoding='utf-8')
+          pairs = [
+              ("    g_pm4_has_rp = false;\n\n    try {\n        nm::pm4::IbLimits limits{};\n",
+               "    g_pm4_has_rp = false;\n\n#if defined(__EXCEPTIONS) && __EXCEPTIONS\n    try {\n#endif\n        nm::pm4::IbLimits limits{};\n"),
+              ("        trim_tls_emit_batch(batch);\n        return NM_EMIT_OK;\n    } catch (const std::bad_alloc &) {\n        if (!borrow_tls) nm_pm4_a740_result_free(out_result);\n        return NM_EMIT_ERR_OUT_OF_CAPACITY;\n    } catch (...) {\n        if (!borrow_tls) nm_pm4_a740_result_free(out_result);\n        return NM_EMIT_ERR_INVALID_ARGUMENT;\n    }\n}\n",
+               "        trim_tls_emit_batch(batch);\n        return NM_EMIT_OK;\n#if defined(__EXCEPTIONS) && __EXCEPTIONS\n    } catch (const std::bad_alloc &) {\n        if (!borrow_tls) nm_pm4_a740_result_free(out_result);\n        return NM_EMIT_ERR_OUT_OF_CAPACITY;\n    } catch (...) {\n        if (!borrow_tls) nm_pm4_a740_result_free(out_result);\n        return NM_EMIT_ERR_INVALID_ARGUMENT;\n    }\n#endif\n}\n"),
+              ("    *out_word_count = 0u;\n    try {\n        nm::pm4::IbLimits lim{};\n",
+               "    *out_word_count = 0u;\n#if defined(__EXCEPTIONS) && __EXCEPTIONS\n    try {\n#endif\n        nm::pm4::IbLimits lim{};\n"),
+              ("        return NM_EMIT_OK;\n    } catch (const std::bad_alloc &) {\n        return NM_EMIT_ERR_OUT_OF_CAPACITY;\n    } catch (...) {\n        return NM_EMIT_ERR_INVALID_ARGUMENT;\n    }\n}\n",
+               "        return NM_EMIT_OK;\n#if defined(__EXCEPTIONS) && __EXCEPTIONS\n    } catch (const std::bad_alloc &) {\n        return NM_EMIT_ERR_OUT_OF_CAPACITY;\n    } catch (...) {\n        return NM_EMIT_ERR_INVALID_ARGUMENT;\n    }\n#endif\n}\n"),
+          ]
+          for old, new in pairs:
+              count = text.count(old)
+              if count != 1:
+                  raise SystemExit(f'patch anchor count {count} != 1: {old.splitlines()[0]!r}')
+              text = text.replace(old, new)
+          guards = text.count('#if defined(__EXCEPTIONS) && __EXCEPTIONS')
+          if guards != 4:
+              raise SystemExit(f'expected 4 __EXCEPTIONS guards after patching, found {guards}')
+          path.write_text(text, encoding='utf-8', newline='')
+          print('emitter.cpp: two try/catch sites guarded with __EXCEPTIONS')
+          PY
+
       - name: Build the images
         id: build-images
         run: |
