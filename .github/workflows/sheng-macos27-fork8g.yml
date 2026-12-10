@@ -326,6 +326,38 @@ jobs:
             UniXNU-sheng/drivers/Ath12kWifi/deps
             UniXNU-sheng/.cache/firmware
 
+      # The cache keeps the configured Mesa build directory but not the cross file next to it
+      # (build/mesa-tu-macos27.cross), because that file is written by build-turnip-darwin.py
+      # outside the cached paths. A restored build.ninja records `--cross-file` and reruns
+      # `meson --internal regenerate` on the first ninja call, which dies with
+      # FileNotFoundError when the cross file is missing. Rewrite it here, with the same
+      # contents build-turnip-darwin.py --target macos27 would generate.
+      - name: Restore the Mesa cross file
+        run: |
+          set -euo pipefail
+          python3 - <<'PYTHON'
+          import subprocess
+          from pathlib import Path
+          build = Path('UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build')
+          ninja = build / 'mesa-tu-macos27' / 'build.ninja'
+          cross = build / 'mesa-tu-macos27.cross'
+          if not ninja.is_file() or cross.is_file():
+              print('Mesa build directory absent or cross file already present; nothing to do')
+              raise SystemExit(0)
+          read = lambda *cmd: subprocess.check_output(cmd, text=True).strip()
+          sdk = read('xcrun', '--sdk', 'macosx', '--show-sdk-path')
+          find = lambda tool: read('xcrun', '--sdk', 'macosx', '--find', tool)
+          flags = ['-target', 'arm64e-apple-macos27.0', '-isysroot', sdk, '-fstack-protector-strong']
+          cross.write_text(
+              '[binaries]\nc = %r\ncpp = %r\nobjc = %r\nar = %r\nstrip = %r\npkg-config = \'/usr/bin/false\'\n'
+              % (find('clang'), find('clang++'), find('clang'), find('ar'), find('strip')) +
+              "[host_machine]\nsystem = 'darwin'\ncpu_family = 'aarch64'\ncpu = 'arm64'\nendian = 'little'\n"
+              "[properties]\nneeds_exe_wrapper = true\n[built-in options]\n" +
+              ''.join('%s = %r\n' % (k, flags) for k in ('c_args', 'cpp_args', 'objc_args', 'c_link_args',
+                                                          'cpp_link_args', 'objc_link_args')))
+          print(f'wrote {cross} for the restored Mesa build directory')
+          PYTHON
+
       - name: Refresh pinned translator checkout
         run: |
           python3 - <<'PYTHON'
