@@ -275,6 +275,10 @@ jobs:
           # The entry-probe caves leave 0xa40 B and the panic renderer is 0xa4f B with the current
           # Xcode clang: the payload stage refuses to patch unless the panic screen is off.
           replace_once('"panic_screen" = true', '"panic_screen" = false')
+          # The fingerprint runtime stages the stock signed fpcsheng.mbn from this unit's firmware
+          # dump. Vendor firmware must not reach the builder repo or its caches, so the 8G port
+          # boots without the runtime; a local build can add it from the user's own dump later.
+          replace_once('"fingerprint" = true', '"fingerprint" = false')
 
           path.write_text(text)
           print('board.toml: macOS memory window set to 6 GiB / no floor / 64 outside ranges')
