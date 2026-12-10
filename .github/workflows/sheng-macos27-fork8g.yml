@@ -197,6 +197,19 @@ jobs:
           path: builder
           persist-credentials: false
 
+      # The pin's GopFramebuffer still accepts only a single-layer swap, so WindowServer's
+      # root+cursor submissions were refused and only the cursor ever reached the panel.
+      # This patch adds the layered scanout on top of the pin: largest active root,
+      # overlay-only retirement, quarter-to-4x scaled roots, and copy-forward into the
+      # other cached roots. It includes NativeLegacyLayers.h and the Request.h helpers.
+      - name: Apply the layered scanout patch
+        run: |
+          set -euo pipefail
+          P="$GITHUB_WORKSPACE/builder/.github/patches/gop-scanout-layer-8g.patch"
+          git -C UniXNU/drivers/GopFramebuffer apply --check "$P"
+          git -C UniXNU/drivers/GopFramebuffer apply "$P"
+          git -C UniXNU/drivers/GopFramebuffer diff --stat
+
       # SEC stamps the PMIC SDAM reboot-reason cell with "bootloader" (2) on every entry, so any
       # later reset - a plain macOS restart included - comes back up in fastboot instead of UEFI.
       # Keep the watchdog and the read-back check, but leave the cell at the normal-boot reason.

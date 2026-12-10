@@ -1,0 +1,1047 @@
+diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
+index 0bfe83e..84242f6 100644
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -1,6 +1,7 @@
+ #define NATIVE_GPU_TRACE_OPTIONAL
+ #include "NativeGpuTrace.h"
+ #include "NativeLegacyRequest.h"
++#include "NativeLegacyLayers.h"
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ // Reuse the unchanged original generic framebuffer implementation. Unknown
+ // backend leaves stop; this class is not yet a published system display.
+@@ -21,6 +22,7 @@
+ #include <kern/clock.h>
+ #include <IOKit/pwr_mgt/IOPM.h>
+ #include <IOKit/pwr_mgt/IOPMpowerState.h>
++#include <kern/task.h>
+ #include <libkern/c++/OSData.h>
+ #include <libkern/c++/OSDictionary.h>
+ #include <libkern/c++/OSNumber.h>
+@@ -330,6 +332,13 @@ extern "C" {volatile uint64_t native_legacy_center_half[2];}
+ // [6] last non-zero doSwapInfoNotify IOReturn, [7] doSwapInfoNotify with words[0]!=0.
+ extern "C" {volatile uint64_t native_legacy_c2_stats[8];}
+ extern "C" {volatile uint64_t (*native_legacy_ring)[2]=nullptr;volatile uint32_t native_legacy_ring_cap=0;volatile uint32_t native_legacy_ring_count;volatile uint64_t native_legacy_snap[64][2];volatile uint32_t native_legacy_snap_count;volatile uint32_t native_legacy_swapstat[16];}
++// What the validator accepted against what the kick reads back from the same request, to tell whether the client rewrites the
++// request between the two. [0] snapshots taken, [1] kicks that compared one, [2] kicks whose layer masks differ from the
++// snapshot, [3] whose four surface slots differ, [4] kicks whose live layers are all disabled while the snapshot's were not
++// (the blank trigger), [5] kicks that substituted the snapshot, [6] the live active layers, [7] the snapshot's, [8] the live
++// updated mask, [9] the snapshot's, [10] the live surface slots present, [11] the snapshot's, [12] the live selected layer,
++// [13] the snapshot's, [14] the live dimensions (w | h << 16), [15] the snapshot's.
++extern "C" {volatile uint32_t native_legacy_kick_probe[16];}
+ // What the compositor presents and where each frame goes: swaps accepted with [0] plain 'BGRA', [1] one-plane compressed '&BGA', [2] half-float
+ // 'RGhA'; [3] swaps refused for the surface's format and [4] that format (the last one); frames [5] the display pipes fetch themselves (8-bit
+ // only), handed to the GPU client as [6] 8-bit and [7] half float, converted by the CPU as [8] 8-bit and [9] half float. A render server
+@@ -452,6 +461,19 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+     OSDeclareDefaultStructors(NativeLegacyDisplay)
+     IOMemoryMap *bootMapping=nullptr;
+     void *shadow=nullptr;uint64_t shadowBytes=0;bool shadowValid=false;
++    // WindowServer rotates a few root surfaces and redraws only the damaged
++    // rectangle into the one it submits next, as if that surface still held the
++    // frame shown last. Cache a writable mapping of each root and copy the
++    // finished frame into the others before the swap completes. The compositor
++    // does not draw while its swap is pending, so those surfaces are idle.
++    struct ForwardTarget {
++        IOMemoryDescriptor *memory;IOMemoryMap *map;
++        uint64_t stride,width,height,span;uint32_t format;
++        bool prepared,refused;uint64_t used;
++    };
++    static constexpr unsigned kForwardTargets=3;
++    ForwardTarget forwardTargets[kForwardTargets]={};
++    uint64_t forwardClock=0,forwardCopies=0,forwardFailures=0;
+     bool primary=false;
+     bool logicalPM=false;
+     bool transferred=false;
+@@ -464,12 +486,31 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         for(auto entry: validated)if(entry==request)return true;
+         return false;
+     }
+-    void removeValidated(const OriginalLegacySwapRequest *request) {for(unsigned i=0;i<8;++i)if(validated[i]==request){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}}
++    void removeValidated(const OriginalLegacySwapRequest *request) {for(unsigned i=0;i<8;++i)if(validated[i]==request){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;clearAccepted(i);}}
+     uint64_t traceRequestIds[8];
+     uint64_t traceNextRequest=0;
+     uint64_t traceId(const OriginalLegacySwapRequest *r) {for(unsigned i=0;i<8;++i)if(validated[i]==r){if(!traceRequestIds[i])traceRequestIds[i]=++traceNextRequest;return traceRequestIds[i];}return 0;}
+     uint64_t validatedAt[8];   // no initializer: IOKit objects are allocated zeroed, and a member memset would push the constructor's call to the original C2 out of the binding check's window
+     uint64_t validatedAtMach[8];   // no initializer: mach_absolute_time() when request was validated
++    // The masks, surface slots and dimensions the validator saw for each tracked request, parallel to validated[]. The kick
++    // compares them with what the request holds then: a client that rewrites a request it already submitted would otherwise
++    // turn an accepted frame into an all-disabled one, and the kick would fill the scanout black.
++    uint32_t acceptedMasks[8][3];   // no initializer, as above
++    OSObject *acceptedSurfaces[8][4];   // no initializer, as above
++    uint32_t acceptedDims[8][2];   // no initializer, as above
++    int acceptedIndex(const OriginalLegacySwapRequest *request) const {
++        if(!request)return -1;
++        for(unsigned i=0;i<8;++i)if(validated[i]==request)return (int)i;
++        return -1;
++    }
++    // The snapshot holds the surfaces it saw, so it holds a reference on each one: the client may release its own between the
++    // validate and the kick, and a kick that substituted the snapshot would then draw a freed surface.
++    void clearAccepted(int slot) {
++        if(slot<0 || slot>=8)return;
++        for(unsigned i=0;i<4;++i) {if(acceptedSurfaces[slot][i]){acceptedSurfaces[slot][i]->release();acceptedSurfaces[slot][i]=nullptr;}}
++        acceptedMasks[slot][0]=0;acceptedMasks[slot][1]=0;acceptedMasks[slot][2]=0;
++        acceptedDims[slot][0]=0;acceptedDims[slot][1]=0;
++    }
+     uint64_t validatedMachAt(const OriginalLegacySwapRequest *request) const {
+         for(unsigned i=0;i<8;++i)if(validated[i]==request)return validatedAtMach[i];
+         return 0;
+@@ -524,7 +565,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+     void addValidated(const OriginalLegacySwapRequest *request) {
+         if(isValidated(request))return;
+         const uint64_t us=nowUs(),mt=mach_absolute_time();
+-        for(unsigned i=0;i<8;++i)if(!validated[i]){validated[i]=request;validatedAt[i]=us;validatedAtMach[i]=mt;return;}
++        for(unsigned i=0;i<8;++i)if(!validated[i]){validated[i]=request;validatedAt[i]=us;validatedAtMach[i]=mt;clearAccepted(i);return;}
++        // All eight slots hold an unretired request. Overwriting slot 0 drops that request's snapshot with it, so drop its references too.
++        clearAccepted(0);
+         validated[0]=request;validatedAt[0]=us;validatedAtMach[0]=mt;
+     }
+     const OriginalLegacySwapRequest *gpuRequest=nullptr;
+@@ -553,7 +596,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+     // Direct scanout state, used on the work loop only. DPU 9.2 inside the MDP block (0xae01000): VIG 0 and 1 at 0x4000 and 0x6000 (source
+     // address 0 at +0x14, stride 0 at +0x24; VIG 1 takes the right half through its own source x), CTL 0 at 0x15000 (flush at +0x18, VIG 0
+     // and 1 are bits 0 and 1). i562: a flush of the two pipes latched within 5.4 ms with no start (the panel refreshes by itself).
+-    struct DirectSlot {OSObject *surface;IOMemoryDescriptor *memory;uint32_t iova;uint64_t used,physical,midPhysical,lastPhysical;};
++    struct DirectSlot {OSObject *surface;IOMemoryDescriptor *memory;uint32_t iova;uint64_t used,physical,midPhysical,lastPhysical;IOMemoryMap *readMap;};
+     static constexpr unsigned kDirectSlots=4;
+     DirectSlot directSlots[kDirectSlots]={};
+     IOMemoryMap *mdpMap=nullptr;
+@@ -594,7 +637,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         lastConfirmedLatchUs=now;lastConfirmedHz=hz;
+     }
+     int shownSlot=-1,pendingSlot=-1,stagedSlot=-1;
+-    uint32_t shownStride=0,stagedStride=0;
++    uint32_t shownStride=0,stagedStride=0,shownFormat=0,stagedFormat=0;
+     // M4.8 Component A: 3-stage direct-scanout pipeline (Stage 1 shownSlot, Stage 2 pendingSlot/latchRequest,
+     // Stage 3 stagedSlot/stagedRequest pre-mapped, pre-fenced, and pre-digested in parallel with Stage 2 latch wait).
+     struct Taken { const OriginalLegacySwapRequest *request; uint64_t seq; };
+@@ -683,7 +726,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+     uint32_t stagedObs5FrameId=0,stagedFenceWaitUs=0;
+     uint8_t stagedDigestFlags=0;
+     void clearStaged() {
+-        stagedRequest=nullptr;stagedSlot=-1;stagedStride=0;stagedReady=false;
++        stagedRequest=nullptr;stagedSlot=-1;stagedStride=0;stagedFormat=0;stagedReady=false;
+         stagedContentHash=0;stagedObs5FrameId=0;stagedFenceWaitUs=0;stagedDigestFlags=0;
+         stagedE1={};
+     }
+@@ -860,6 +903,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         if(pick<0)return -1;
+         DirectSlot &slot=directSlots[pick];
+         if(slot.surface) {
++            OSSafeReleaseNULL(slot.readMap);
+             slot.memory->complete();OSSafeReleaseNULL(slot.memory);OSSafeReleaseNULL(slot.surface);
+             native_legacy_direct[6]=native_legacy_direct[6]+1;
+         }
+@@ -878,7 +922,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         const uint64_t firstPa=count?directPages[0]:0;
+         const uint64_t midPa=count?directPages[count/2]:0;
+         const uint64_t lastPa=count?directPages[count-1]:0;
+-        slot={surface,memory,iova,directClock,firstPa,midPa,lastPa};
++        slot={surface,memory,iova,directClock,firstPa,midPa,lastPa,nullptr};
+         native_legacy_direct[1]=native_legacy_direct[1]+1;
+         return pick;
+     }
+@@ -1059,6 +1103,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         const OriginalLegacySwapRequest *request=stagedRequest;
+         const int slot=stagedSlot;
+         const uint32_t stride=stagedStride;
++        const uint32_t format=stagedFormat;
+         if(phase1) {
+             pendingContentHash=stagedContentHash;
+             pendingObs5FrameId=stagedObs5FrameId;
+@@ -1070,6 +1115,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         clearStaged();
+         native_legacy_swap_stage(1);
+         flip(directSlots[slot].iova,stride);directBoot=false;
++        shownFormat=format;
+         native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);
+         if(phase1) {
+             Phase1Write update;
+@@ -1106,22 +1152,47 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         const OriginalLegacySwapRequest *next=firstUntaken();
+         if(!next || !isValidated(next))return;
+         if(presentNotDue(next))return;
+-        OSObject *surface=nullptr;
+-        memcpy(&surface,reinterpret_cast<const unsigned char *>(next)+kRequestSurfaces,sizeof(surface));
+-        if(!surface || !surface->metaCast("IOSurface"))return;
+-        IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
++        auto bytes=reinterpret_cast<const unsigned char *>(next);
++        auto word=[&](unsigned offset){uint32_t value=0;memcpy(&value,bytes+offset,4);return value;};
++        // Same reason as kickOnce: stage the frame the validator accepted, not whatever the client left behind in the request.
++        const int snapshotSlot=acceptedIndex(next);
++        OSObject *surfaces[4]={};
++        uint32_t snapUpdated=0,snapDisabled=0;
++        if(snapshotSlot>=0) {
++            for(unsigned i=0;i<4;++i)surfaces[i]=acceptedSurfaces[snapshotSlot][i];
++            snapUpdated=acceptedMasks[snapshotSlot][0];snapDisabled=acceptedMasks[snapshotSlot][1];
++        } else memcpy(surfaces,bytes+kRequestSurfaces,sizeof(surfaces));
++        NativeLegacyLayerGeometry layers[4]={};
++        for(unsigned i=0;i<4;++i) {
++            OSObject *candidate=surfaces[i];
++            if(!candidate || !candidate->metaCast("IOSurface"))continue;
++            layers[i].present=1;
++            layers[i].width=native_legacy_surface_width(candidate);
++            layers[i].height=native_legacy_surface_height(candidate);
++            layers[i].stride=native_legacy_surface_stride(candidate);
++            layers[i].allocation=native_legacy_surface_allocation(candidate);
++            layers[i].format=native_legacy_surface_format(candidate);
++            layers[i].planes=native_legacy_surface_planes(candidate);
++            IOMemoryDescriptor *candidateMemory=native_legacy_surface_descriptor(candidate);
++            if(candidateMemory && candidateMemory->metaCast("IOMemoryDescriptor")) {
++                layers[i].memory=1;
++                layers[i].descriptorBytes=candidateMemory->getLength();
++            }
++        }
+         uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+-        uint32_t srcRect[4]={},dstRect[4]={};
+-        memcpy(srcRect,reinterpret_cast<const unsigned char *>(next)+kRequestRect0,sizeof(srcRect));
+-        memcpy(dstRect,reinterpret_cast<const unsigned char *>(next)+kRequestRect1,sizeof(dstRect));
+-        if(!native_legacy_is_full_rect(srcRect,width,height) ||
+-           !native_legacy_is_full_rect(dstRect,width,height))return;
+-        const uint64_t sourceStride=native_legacy_surface_stride(surface);
+-        const uint64_t allocation=native_legacy_surface_allocation(surface);
+-        const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);
++        const uint32_t stageUpdated=snapshotSlot>=0?snapUpdated:word(kRequestMasks);
++        const uint32_t stageDisabled=snapshotSlot>=0?snapDisabled:word(kRequestMasks+4);
++        const uint32_t active=native_legacy_active_layers(stageUpdated,stageDisabled);
++        const int selected=native_legacy_select_scanout_layer(layers,active,width,height,0);
++        if(selected<0)return;
++        // A flipped slot is scanned out at its own stride: only a panel-sized
++        // root can take the direct pipeline.
++        if(layers[selected].width!=width || layers[selected].height!=height)return;
++        OSObject *surface=surfaces[selected];
++        IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
++        const uint64_t sourceStride=layers[selected].stride;
++        const uint32_t format=layers[selected].format,planes=layers[selected].planes;
+         if(!memory || !memory->metaCast("IOMemoryDescriptor") ||
+-           !native_legacy_surface_bounds(width,height,sourceStride,allocation,memory->getLength()) ||
+-           native_legacy_surface_width(surface)<width || native_legacy_surface_height(surface)<height ||
+            !nativeBgra(format,planes))return;
+         const int slot=directSlot(surface,memory);
+         if(slot<0 || slot==shownSlot || slot==pendingSlot)return;
+@@ -1129,6 +1200,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         stagedRequest=next;
+         stagedSlot=slot;
+         stagedStride=uint32_t(sourceStride);
++        stagedFormat=format;
+         stagedReady=false;
+         stagedE1={};
+         noteScanTaken(next,directSlots[slot].memory);
+@@ -1285,6 +1357,15 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         const int prevShown=shownSlot;
+         shownSlot=pendingSlot;pendingSlot=-1;
+         stat(10);note(5,shownSlot,latchRequest);
++        // The flush has cleared, so the root just latched is being scanned and
++        // the one it replaced is idle until the compositor draws into it again.
++        // Mirror the completed frame into every other cached root before the
++        // swap retires; WindowServer redraws only the damaged rectangle into
++        // whichever root it submits next, assuming that root still held it.
++        if(!pending && shownSlot>=0 && shownStride && shownFormat) {
++            uint32_t fw=0,fh=0;getDisplayDimensions(&fw,&fh);
++            forwardDirectFrame(directSlots[shownSlot],shownStride,fw,fh,shownFormat);
++        }
+         const OriginalLegacySwapRequest *request=latchRequest;latchRequest=nullptr;
+         const uint64_t confirmedTime=pending?0:latchNow;
+         if(snapshotPin.active()) {
+@@ -1393,10 +1474,10 @@ public:
+         };
+         if(loop)loop->runAction(action,this,&args);else finishGpuSwap(status);
+     }
+-    void free() override {stopVsync();if(logicalPM){PMstop();logicalPM=false;}primary=false;OSSafeReleaseNULL(bootMapping);IOMobileFramebufferLegacy::free();}
++    void free() override {stopVsync();releaseForwardTargets();if(logicalPM){PMstop();logicalPM=false;}primary=false;OSSafeReleaseNULL(bootMapping);IOMobileFramebufferLegacy::free();}
+     void stop(IOService *provider) override {
+         stopVsync();
+-        transferred=false;for(unsigned i=0;i<8;++i){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}
++        transferred=false;for(unsigned i=0;i<8;++i){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;clearAccepted(i);}
+         gpuRequest=nullptr;gpuRetired=false;
+         // The timer and cancellation must take ownership of a request on the same work loop.
+         auto revoke=[](OSObject *owner,void *,void *,void *,void *)->IOReturn {
+@@ -1411,6 +1492,7 @@ public:
+             d->scanReturn.reset();
+             d->snapshotPin.cancelPendingWork();
+             d->directOn=false;
++            d->releaseForwardTargets();
+             __atomic_store_n(&gDirectDisplay,nullptr,__ATOMIC_RELEASE);
+             d->fenceFor=nullptr;d->fenceTarget=0;d->fenceSince=0;d->fenceCaptured=false;d->fenceSlow=false;d->traceGpuComplete=false;
+             d->timedKickDeferred=false;
+@@ -1528,8 +1610,10 @@ public:
+     // The render server paces its display timer by the minimum refresh interval in IOMFBDisplayRefresh (int-209: no vsync client ever
+     // registered, frames came every 16.7 ms), and the generic slot 301 fixes it at 1/60 s. With vsync=<Hz> it reports the panel's
+     // own rate instead; the maximum interval and the step keep the original values. Words in 32.32 seconds, then their mach times.
+-    // The original maximum interval is 1/24 s (int-240), which offers the render server a 24 to vsync Hz range. The panel has no
+-    // variable refresh, so vsync-fixed=1 reports the maximum interval equal to the minimum: one fixed rate.
++    // The original maximum interval is 1/24 s (int-240), which offers the render server a 24 to vsync Hz range. vsync-fixed=1 keeps
++    // that range and only moves the minimum interval to the panel rate; collapsing the range to one rate made the render server treat
++    // the panel as unfixed, never register a vsync client and fall back to its own 60 Hz timer (the desktop lost its 120 Hz). Only a
++    // caller that explicitly asks for a fixed interval (fixed) collapses it.
+     bool getRefreshAttributes(uint64_t *words,bool fixed) override {
+         if(!IOMobileFramebufferLegacy::getRefreshAttributes(words,fixed) || !words)return false;
+         unsigned hz=native_legacy_refresh_hz();
+@@ -1538,7 +1622,7 @@ public:
+         const uint64_t interval=(1ull<<32)/hz;
+         uint64_t machTime=0;nanoseconds_to_absolutetime(interval*1000000000ull>>32,&machTime);
+         words[0]=interval;words[1]=machTime;
+-        if(fixed || locked==1){words[2]=interval;words[3]=machTime;}
++        if(fixed){words[2]=interval;words[3]=machTime;}
+         native_legacy_vsync_observed(5,hz);
+         return true;
+     }
+@@ -1557,6 +1641,90 @@ public:
+         } while(rekick && !transferred);
+         kicking=false;
+     }
++    void releaseForwardTarget(ForwardTarget &entry) {
++        if(!entry.memory)return;
++        if(entry.map)entry.map->release();
++        if(entry.prepared)entry.memory->complete();
++        entry.memory->release();
++        entry={};
++    }
++    void releaseForwardTargets() {for(auto &entry:forwardTargets)releaseForwardTarget(entry);}
++    // Record the root whose frame was just copied to the scanout and bring the
++    // other cached roots of the same geometry up to date. `pixels` is a
++    // cacheable mapping of the completed frame.
++    void forwardFrame(IOMemoryDescriptor *memory,uint64_t stride,uint32_t width,uint32_t height,uint32_t format,
++                      const void *pixels,uint32_t pixelBytes,IOMemoryDescriptor *skip=nullptr,
++                      IOMemoryDescriptor *skip2=nullptr) {
++        const uint64_t rowBytes=(uint64_t)width*pixelBytes;
++        if(!memory || !pixels || !rowBytes || !height || stride<rowBytes)return;
++        const uint64_t span=(uint64_t)(height-1)*stride+rowBytes;
++        if(!span || span>(512ull<<20))return;
++        ForwardTarget *current=nullptr,*victim=nullptr;
++        for(auto &entry:forwardTargets) {
++            if(entry.memory==memory && entry.stride==stride && entry.width==width &&
++               entry.height==height && entry.format==format) {current=&entry;break;}
++            if(!victim || !entry.memory || (victim->memory && entry.used<victim->used))victim=&entry;
++        }
++        if(!current) {
++            if(!victim)return;
++            releaseForwardTarget(*victim);
++            memory->retain();
++            victim->memory=memory;victim->stride=stride;victim->width=width;
++            victim->height=height;victim->span=span;victim->format=format;
++            current=victim;
++        }
++        current->used=++forwardClock;
++        for(auto &entry:forwardTargets) {
++            if(&entry==current || entry.memory==skip || entry.memory==skip2 || !entry.memory || entry.refused ||
++               entry.stride!=stride || entry.width!=width || entry.height!=height ||
++               entry.format!=format || entry.span!=span)continue;
++            if(!entry.map) {
++                if(entry.memory->prepare()!=kIOReturnSuccess) {entry.refused=true;forwardFailures=forwardFailures+1;continue;}
++                entry.prepared=true;
++                entry.map=entry.memory->createMappingInTask(kernel_task,0,kIOMapAnywhere,0,span);
++                if(!entry.map || entry.map->getLength()<span) {
++                    if(entry.map){entry.map->release();entry.map=nullptr;}
++                    entry.refused=true;forwardFailures=forwardFailures+1;continue;
++                }
++            }
++            native_legacy_forward_rows(reinterpret_cast<void *>(entry.map->getVirtualAddress()),
++                pixels,stride,rowBytes,height);
++            // WindowServer may map its surfaces write-combined: clean the cached
++            // copy to memory so its reads see it and no dirty line written back
++            // later can overwrite what it draws next.
++            entry.memory->performOperation(kIOMemoryIncoherentIOStore,0,span);
++            forwardCopies=forwardCopies+1;
++        }
++    }
++    // The direct and staged paths flip a root that WindowServer filled with
++    // damage-only drawing, assuming that root still held the frame shown last.
++    // Bring every other cached root of the same geometry up to date with the
++    // frame the DPU just latched, so the next damage-only submit starts from
++    // the whole previous frame instead of a stale one.
++    void forwardDirectFrame(DirectSlot &slot,uint64_t stride,uint32_t width,uint32_t height,uint32_t format) {
++        if(!slot.memory || !stride || !width || !height || !format)return;
++        if(!slot.readMap) {
++            slot.readMap=slot.memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);
++            if(!slot.readMap || !slot.readMap->getVirtualAddress()) {
++                OSSafeReleaseNULL(slot.readMap);
++                forwardFailures=forwardFailures+1;
++                return;
++            }
++        }
++        const void *pixels=reinterpret_cast<const void *>(slot.readMap->getVirtualAddress());
++        flush_dcache64((addr64_t)pixels,(unsigned)slot.readMap->getLength(),false);
++        IOMemoryDescriptor *skip=(stagedRequest && stagedSlot>=0)?directSlots[stagedSlot].memory:nullptr;
++        // A snapshot pins one root while its thread reads it; that root is still
++        // stale like the others, but it is being read right now, so keep it out
++        // of the copy set instead of skipping the whole forward. Skipping the
++        // forward left every other root stale and the next damage-only submit
++        // drew the moving keyboard over an old frame (the smeared trail).
++        IOMemoryDescriptor *pinned=nullptr;
++        if(snapshotPin.active() && snapshotPin.pinnedPage)
++            pinned=const_cast<IOMemoryDescriptor *>(reinterpret_cast<const IOMemoryDescriptor *>(snapshotPin.pinnedPage));
++        if(pinned==slot.memory)pinned=nullptr;
++        forwardFrame(slot.memory,stride,width,height,format,pixels,4,skip,pinned);
++    }
+     void kickOnce() {
+         unsigned enabled=0;PE_parse_boot_argn("offline-legacy-transfer",&enabled,sizeof(enabled));
+         stat(1);
+@@ -1578,9 +1746,84 @@ public:
+         // The owned GPU instrument completes its work before submission.
+         // The separate original software-renderer experiment uses completed
+         // synchronous CPU surfaces, with no GPU or display fence fabricated.
+-        OSObject *surface=nullptr;
+-        memcpy(&surface,reinterpret_cast<const unsigned char *>(request)+kRequestSurfaces,sizeof(surface));
+-        if(!surface) {
++        auto bytes=reinterpret_cast<const unsigned char *>(request);
++        auto word=[&](unsigned offset){uint32_t value=0;memcpy(&value,bytes+offset,4);return value;};
++        // The validator's snapshot wins over the live request. A client is free to rewrite a request it already submitted (the
++        // pointer stays the same, so isValidated stays true) and that turned every accepted frame into an all-disabled one, which
++        // made the kick fill the scanout black 53 times in a row. Reading the accepted copy back means a kick always shows the
++        // frame the validator approved.
++        const int snapshotSlot=acceptedIndex(request);
++        OSObject *surfaces[4]={};
++        uint32_t snapUpdated=0,snapDisabled=0;
++        if(snapshotSlot>=0) {
++            for(unsigned i=0;i<4;++i)surfaces[i]=acceptedSurfaces[snapshotSlot][i];
++            snapUpdated=acceptedMasks[snapshotSlot][0];snapDisabled=acceptedMasks[snapshotSlot][1];
++        } else memcpy(surfaces,bytes+kRequestSurfaces,sizeof(surfaces));
++        NativeLegacyLayerGeometry layers[4]={};
++        for(unsigned i=0;i<4;++i) {
++            OSObject *candidate=surfaces[i];
++            if(!candidate || !candidate->metaCast("IOSurface"))continue;
++            layers[i].present=1;
++            layers[i].width=native_legacy_surface_width(candidate);
++            layers[i].height=native_legacy_surface_height(candidate);
++            layers[i].stride=native_legacy_surface_stride(candidate);
++            layers[i].allocation=native_legacy_surface_allocation(candidate);
++            layers[i].format=native_legacy_surface_format(candidate);
++            layers[i].planes=native_legacy_surface_planes(candidate);
++            IOMemoryDescriptor *candidateMemory=native_legacy_surface_descriptor(candidate);
++            if(candidateMemory && candidateMemory->metaCast("IOMemoryDescriptor")) {
++                layers[i].memory=1;
++                layers[i].descriptorBytes=candidateMemory->getLength();
++            }
++        }
++        uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
++        const uint32_t liveUpdated=word(kRequestMasks),liveDisabled=word(kRequestMasks+4),liveBackground=word(kRequestMasks+8);
++        // With a snapshot the kick drives the accepted state, not whatever the client left in the request by now.
++        const uint32_t useUpdated=snapshotSlot>=0?snapUpdated:liveUpdated;
++        const uint32_t useDisabled=snapshotSlot>=0?snapDisabled:liveDisabled;
++        const uint32_t active=native_legacy_active_layers(useUpdated,useDisabled);
++        const int selected=native_legacy_select_scanout_layer(layers,active,width,height,1);
++        // Compare the request as the validator accepted it against what the kick reads from the same memory now. A client that
++        // reuses a request it already submitted leaves the pointer (so isValidated stays true) but rewrites its masks and
++        // surfaces, which turns an accepted frame into an all-disabled one and fills the scanout black.
++        {
++            const int probeSlot=acceptedIndex(request);
++            if(probeSlot>=0) {
++                const uint32_t *acceptedMask=acceptedMasks[probeSlot];
++                const uint32_t acceptedActive=native_legacy_active_layers(acceptedMask[0],acceptedMask[1]);
++                const uint32_t liveActive=native_legacy_active_layers(liveUpdated,liveDisabled);
++                OSObject *liveSurfacesPtr[4]={};memcpy(liveSurfacesPtr,bytes+kRequestSurfaces,sizeof(liveSurfacesPtr));
++                unsigned surfaceDiffs=0,liveSurfaces=0,acceptedSurfacesPresent=0;
++                for(unsigned i=0;i<4;++i) {
++                    if(liveSurfacesPtr[i])liveSurfaces=liveSurfaces+1;
++                    if(acceptedSurfaces[probeSlot][i])acceptedSurfacesPresent=acceptedSurfacesPresent+1;
++                    if(liveSurfacesPtr[i]!=acceptedSurfaces[probeSlot][i])surfaceDiffs=surfaceDiffs+1;
++                }
++                native_legacy_kick_probe[1]=native_legacy_kick_probe[1]+1;
++                if(snapshotSlot>=0)native_legacy_kick_probe[5]=native_legacy_kick_probe[5]+1;
++                if(liveUpdated!=acceptedMask[0] || liveDisabled!=acceptedMask[1] || liveBackground!=acceptedMask[2])native_legacy_kick_probe[2]=native_legacy_kick_probe[2]+1;
++                if(surfaceDiffs)native_legacy_kick_probe[3]=native_legacy_kick_probe[3]+1;
++                if(!liveActive && acceptedActive)native_legacy_kick_probe[4]=native_legacy_kick_probe[4]+1;
++                native_legacy_kick_probe[6]=liveActive;
++                native_legacy_kick_probe[7]=acceptedActive;
++                native_legacy_kick_probe[8]=liveUpdated;
++                native_legacy_kick_probe[9]=acceptedMask[0];
++                native_legacy_kick_probe[10]=liveSurfaces;
++                native_legacy_kick_probe[11]=acceptedSurfacesPresent;
++                native_legacy_kick_probe[12]=selected>=0?(uint32_t)selected:0xffffffffU;
++                native_legacy_kick_probe[13]=acceptedDims[probeSlot][0]|(acceptedDims[probeSlot][1]<<16);
++                native_legacy_kick_probe[14]=width|(height<<16);
++                native_legacy_kick_probe[15]=acceptedMask[2];
++            }
++        }
++        if(selected<0 && active) {
++            // Cursor-only and other overlay updates leave the last root frame on
++            // the scanout. Complete them so the compositor's queue keeps moving.
++            native_legacy_transfer_observed(kIOReturnSuccess,request,0);
++            finishTransfer(request,false,mach_absolute_time());
++            return;
++        }
++        if(selected<0) {
+             // Validated blank swap (all layers disabled over black): solid-fill the actual GOP.
+             PE_Video blank={};
+             uint32_t bw=0,bh=0;getDisplayDimensions(&bw,&bh);
+@@ -1608,38 +1851,32 @@ public:
+             finishTransfer(request,false,mach_absolute_time());
+             return;
+         }
+-        if(!surface->metaCast("IOSurface"))return;
++        OSObject *surface=surfaces[selected];
+         IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
+         PE_Video video={};
+-        uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+-        uint32_t srcRect[4]={},dstRect[4]={};
+-        memcpy(srcRect,reinterpret_cast<const unsigned char *>(request)+kRequestRect0,sizeof(srcRect));
+-        memcpy(dstRect,reinterpret_cast<const unsigned char *>(request)+kRequestRect1,sizeof(dstRect));
+-        const uint64_t surfW=native_legacy_surface_width(surface),surfH=native_legacy_surface_height(surface);
+-        const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);
+-        const bool half=nativeHalf(format,planes);
+-        const uint32_t bpp=half?8u:4u;
+         uint64_t length=(uint64_t)width*height*4;
+-        uint64_t sourceStride=native_legacy_surface_stride(surface);
+-        uint64_t allocation=native_legacy_surface_allocation(surface);
+-        if(!memory || !memory->metaCast("IOMemoryDescriptor") ||
+-           !nativeScanoutFormat(format,planes) ||
+-           !native_legacy_rect_in_bounds(srcRect,surfW,surfH) ||
+-           !native_legacy_rect_in_bounds(dstRect,width,height) ||
+-           !native_legacy_surface_bounds_bpp(srcRect[0]+srcRect[2],srcRect[1]+srcRect[3],bpp,sourceStride,allocation,memory->getLength()) ||
++        uint64_t sourceStride=layers[selected].stride;
++        uint64_t allocation=layers[selected].allocation;
++        const uint32_t sourceWidth=(uint32_t)layers[selected].width;
++        const uint32_t sourceHeight=(uint32_t)layers[selected].height;
++        // A root backed at another scale than the panel is sampled onto it; the
++        // direct scanout and GPU copy paths only ever emit panel-sized frames.
++        const bool scaled=sourceWidth!=width || sourceHeight!=height;
++        if(!memory || !memory->metaCast("IOMemoryDescriptor") || !native_legacy_surface_bounds(sourceWidth,sourceHeight,sourceStride,allocation,memory->getLength()) ||
++           !nativeScanoutFormat(layers[selected].format,layers[selected].planes) ||
+            PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() ||
+            video.v_width!=width || video.v_height!=height || video.v_depth!=32 || video.v_rotate ||
+            !native_legacy_surface_bounds(width,height,video.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {
+             native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
+         }
+-        const bool nativeFull=native_legacy_is_full_rect(srcRect,width,height) &&
+-            native_legacy_is_full_rect(dstRect,width,height) && surfW>=width && surfH>=height;
+         // The diagnostic renderer repaints the page over the scanout until it is told the system owns the display; the GPU path needs that as much
+         // as the CPU copy (int-093: accepted swaps were GPU-copied under a page that kept drawing).
+         if(!gpuBypass) {
+             if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
+         }
+         noteSurface(surface,memory);
++        const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);
++        const bool half=nativeHalf(format,planes);
+         if(half) {
+             // Every 32nd half-float frame: the centre pixel's four raw components and the sample count, for the boot log. They tell
+             // whether a compositor writes linear or encoded values (a mid grey is 0.214 linear and 0.5 encoded).
+@@ -1647,14 +1884,14 @@ public:
+             if((tick++&31)==0) {
+                 uint16_t pixel[4]={};
+                 IOMemoryDescriptor *descriptor=OSDynamicCast(IOMemoryDescriptor,memory);
+-                const uint64_t offset=(uint64_t)(srcRect[1]+srcRect[3]/2)*sourceStride+(uint64_t)(srcRect[0]+srcRect[2]/2)*8;
++                const uint64_t offset=(uint64_t)(sourceHeight/2)*sourceStride+(uint64_t)(sourceWidth/2)*8;
+                 if(descriptor && offset+8<=descriptor->getLength() && descriptor->readBytes(offset,pixel,8)==8) {
+                     native_legacy_center_half[0]=(uint64_t)pixel[0]|(uint64_t)pixel[1]<<16|(uint64_t)pixel[2]<<32|(uint64_t)pixel[3]<<48;
+                     native_legacy_center_half[1]=native_legacy_center_half[1]+1;
+                 }
+             }
+         }
+-        if(nativeFull && directOn && !half && !gpuBypass && latchRequest)stat(5);
++        if(directOn && !half && !gpuBypass && latchRequest)stat(5);
+         if(phase1) {
+             Phase1Write update;
+             if(obsGet(5)!=sourceStride) {
+@@ -1663,7 +1900,7 @@ public:
+             }
+             obsSet(6,format);obsSet(7,planes);
+         }
+-        if(nativeFull && directOn && !half && !gpuBypass && !latchRequest) {
++        if(directOn && !half && !gpuBypass && !latchRequest && !scaled) {
+             const int slot=directSlot(surface,memory);
+             if(!gpuWrote(request,slot>=0?&directSlots[slot]:nullptr,&pendingE1)) {transferred=true;return;}
+             if(slot>=0) {
+@@ -1678,6 +1915,7 @@ public:
+                 noteScanTaken(request,directSlots[slot].memory);
+                 native_legacy_swap_stage(1);
+                 flip(directSlots[slot].iova,uint32_t(sourceStride));directBoot=false;
++                shownFormat=format;
+                 native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);
+                 if(phase1) {
+                     Phase1Write update;
+@@ -1693,14 +1931,14 @@ public:
+             }
+             native_legacy_direct[7]=native_legacy_direct[7]+1;
+         }
+-        if(!nativeFull && directOn && fenceTimer && !latchRequest) {
++        if(scaled && directOn && fenceTimer && !latchRequest) {
+             if(!gpuWrote(request,nullptr,&pendingE1)) {transferred=true;return;}
+         }
+         if(snapshotPin.deferFallbackKickIfActive())return;
+         directToBoot();
+         noteScanTaken(request,&scanBlank);
+         stat(7);note(7,-1,request);
+-        if(nativeFull && !gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
++        if(!gpuBypass && !scaled && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
+             // The GPU writes the scanout memory behind the CPU's back: the differential copy's picture of it is stale from now on.
+             native_legacy_swap_stage(1);countFormat(half?7:6);
+             obsPath(half?3:2);
+@@ -1722,32 +1960,21 @@ public:
+             OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNoMemory,request,0);return;
+         }
+         flush_dcache64((addr64_t)source->getVirtualAddress(),(unsigned)source->getLength(),false);
+-        if(!nativeFull) {
+-            if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
+-            uint64_t copyStart;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyStart));
+-            const int blitted=native_legacy_blit_scaled(
+-                reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
+-                bootMapping->getLength(),video.v_rowBytes,width,height,
+-                reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,
+-                srcRect,dstRect,half?1:0,half?halfTable():nullptr,0xff000000U);
+-            if(!blitted) {
+-                OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
+-            }
+-            __asm__ volatile("dsb sy" ::: "memory");
+-            {uint64_t copyEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,length);}
+-            shadowValid=false;OSSafeReleaseNULL(source);transferred=true;countFormat(half?9:8);obsPath(half?5:4);
+-            native_legacy_transfer_observed(kIOReturnSuccess,request,length);
+-            finishTransfer(request,false,mach_absolute_time());
+-            return;
+-        }
+         if(half) {
+             if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
+             uint64_t copyStart;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyStart));
+-            if(!convertHalfRows(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),bootMapping->getLength(),video.v_rowBytes,
+-                reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,width,height)) {
++            const int converted=scaled
++                ? native_legacy_copy_scaled(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),bootMapping->getLength(),video.v_rowBytes,
++                    width,height,reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,
++                    sourceWidth,sourceHeight,halfTable())
++                : convertHalfRows(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),bootMapping->getLength(),video.v_rowBytes,
++                    reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,width,height);
++            if(!converted) {
+                 OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
+             }
+             __asm__ volatile("dsb sy" ::: "memory");
++            forwardFrame(memory,sourceStride,sourceWidth,sourceHeight,layers[selected].format,
++                reinterpret_cast<const void *>(source->getVirtualAddress()),8);
+             {uint64_t copyEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,length);}
+             shadowValid=false;OSSafeReleaseNULL(source);transferred=true;countFormat(9);
+             obsPath(5);
+@@ -1755,9 +1982,15 @@ public:
+             finishTransfer(request,false,mach_absolute_time());
+             return;
+         }
+-        if(!native_legacy_copy_layout(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
+-            bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),
+-            source->getLength(),sourceStride,width,height)) {
++        const int layoutValid=scaled
++            ? native_legacy_copy_scaled_layout(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
++                bootMapping->getLength(),video.v_rowBytes,width,height,
++                reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),
++                sourceStride,sourceWidth,sourceHeight,nullptr)
++            : native_legacy_copy_layout(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
++                bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),
++                source->getLength(),sourceStride,width,height);
++        if(!layoutValid) {
+             OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
+         }
+         if(!native_legacy_prepare_scanout()) {
+@@ -1765,7 +1998,18 @@ public:
+         }
+         uint64_t copyStart;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyStart));
+         uint64_t stored=UINT64_MAX;
+-        {
++        if(scaled) {
++            // The shadow holds panel-sized frames; a differently scaled root
++            // cannot be compared against it, so sample straight onto the GOP.
++            shadowValid=false;
++            if(!native_legacy_copy_scaled(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
++                bootMapping->getLength(),video.v_rowBytes,width,height,
++                reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),
++                sourceStride,sourceWidth,sourceHeight,nullptr)) {
++                OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
++            }
++            stored=length;
++        } else {
+             // Store only what changed since the previous frame (the scanout memory is slow device memory).
+             uint64_t need=(uint64_t)width*height*4;
+             // Differential copy is opt-in (fb-diff=1): on hardware it reads the whole source every frame and was not faster
+@@ -1780,7 +2024,7 @@ public:
+                     source->getLength(),sourceStride,width,height,shadow,shadowValid);
+             if(stored!=UINT64_MAX)shadowValid=true;
+         }
+-        if(stored==UINT64_MAX) {
++        if(!scaled && stored==UINT64_MAX) {
+             shadowValid=false;
+             if(!native_legacy_copy_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
+                 bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),
+@@ -1790,6 +2034,8 @@ public:
+             stored=length;
+         }
+         __asm__ volatile("dsb sy" ::: "memory");
++        forwardFrame(memory,sourceStride,sourceWidth,sourceHeight,layers[selected].format,
++            reinterpret_cast<const void *>(source->getVirtualAddress()),4);
+         {uint64_t copyEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,stored);}
+         OSSafeReleaseNULL(source);transferred=true;countFormat(8);obsPath(4);
+         native_legacy_transfer_observed(kIOReturnSuccess,request,length);
+@@ -2030,58 +2276,78 @@ public:
+ #endif
+     bool validateSwap(const OriginalLegacySwapRequest *request) override {
+         // Qualified original request fields are packed; use memcpy for each
+-        // access. Accept one untransformed, nonplanar BGRA/'&BGA'/'RGhA' surface
+-        // with real original backing memory covering srcRect and dstRect inside
+-        // the display dimensions. Native 1:1 full-frame swaps take DPU direct
+-        // scanout; scaled/letterboxed swaps (e.g., AirPlay mirror Mode 37) use
+-        // the CPU scaled blit onto bootMapping.
++        // access. A swap may carry a full-screen root plus overlays. Select the
++        // largest compatible root; a swap with only small overlays leaves the
++        // previous root on the scanout and is completed without composition.
+         auto bytes=reinterpret_cast<const unsigned char *>(request);
+         auto word=[&](unsigned offset){uint32_t value=0;memcpy(&value,bytes+offset,4);return value;};
+         OSObject *surface=nullptr;unsigned reason=1;bool accepted=false;
++        // Function scope so the accepted snapshot below can see them; the kick
++        // reads these back from the same request and we must remember the values.
++        OSObject *surfaces[4]={};uint32_t updated=0,disabled=0,background=0;
+         unsigned enabled=0;PE_parse_boot_argn("offline-legacy-validate",&enabled,sizeof(enabled));
+         if(enabled==1 && logicalPM && primary && bootMapping && request) {
+-            reason=2;OSObject *surfaces[4]={};memcpy(surfaces,bytes+kRequestSurfaces,sizeof(surfaces));surface=surfaces[0];
++            reason=2;memcpy(surfaces,bytes+kRequestSurfaces,sizeof(surfaces));
+             uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+-            if(surface && surface->metaCast("IOSurface") && !surfaces[1] && !surfaces[2] && !surfaces[3] &&
+-               native_legacy_single_layer_state(word(kRequestMasks),word(kRequestMasks+4),word(kRequestMasks+8))) {
++            updated=word(kRequestMasks);disabled=word(kRequestMasks+4);
++            background=word(kRequestMasks+8);
++            const uint32_t active=native_legacy_active_layers(updated,disabled);
++            bool options=true;for(unsigned offset=kRequestOptions;offset<=kRequestOptions+8;offset+=4)options=options && word(offset)==0;
++            bool surfacesNull=true;for(OSObject *candidate:surfaces)surfacesNull=surfacesNull && !candidate;
++            if(width && height && options && word(kRequestDims)==width && word(kRequestDims+4)==height &&
++               native_legacy_layer_masks_valid(updated,disabled,background)) {
+                 reason=3;
+-                uint32_t srcRect[4]={},dstRect[4]={};
+-                memcpy(srcRect,bytes+kRequestRect0,sizeof(srcRect));
+-                memcpy(dstRect,bytes+kRequestRect1,sizeof(dstRect));
+-                bool options=true;for(unsigned offset=kRequestOptions;offset<=kRequestOptions+8;offset+=4)options=options && word(offset)==0;
+-                if(width && height &&
+-                   native_legacy_rect_in_bounds(srcRect,16384,16384) &&
+-                   native_legacy_rect_in_bounds(dstRect,width,height) &&
+-                   options && word(kRequestDims)==width && word(kRequestDims+4)==height) {
+-                    reason=4;
+-                    IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
+-                    const uint64_t surfW=native_legacy_surface_width(surface),surfH=native_legacy_surface_height(surface);
+-                    const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);
+-                    const uint32_t bpp=nativeHalf(format,planes)?8u:4u;
+-                    if(native_legacy_rect_in_bounds(srcRect,surfW,surfH) &&
+-                       nativeScanoutFormat(format,planes) &&
+-                       memory && memory->metaCast("IOMemoryDescriptor") &&
+-                       native_legacy_surface_bounds_bpp(srcRect[0]+srcRect[2],srcRect[1]+srcRect[3],bpp,
+-                           native_legacy_surface_stride(surface),
+-                           native_legacy_surface_allocation(surface),memory->getLength())) {
+-                        reason=0;accepted=true;
+-                        countFormat(nativeHalf(format,planes)?2:format==0x26424741?1:0);
+-                    } else {
+-                        if(!nativeScanoutFormat(format,planes)) {countFormat(3);native_legacy_formats[4]=format;}
+-                        native_legacy_surface_rejected(surfW,surfH,format,planes,native_legacy_surface_stride(surface),
+-                            native_legacy_surface_allocation(surface),memory?memory->getLength():0);
++                NativeLegacyLayerGeometry layers[4]={};
++                bool layersValid=true;
++                for(unsigned i=0;i<4;++i) {
++                    OSObject *candidate=surfaces[i];
++                    if(!candidate)continue;
++                    if(!candidate->metaCast("IOSurface")) {
++                        if(active&(1U<<i))layersValid=false;
++                        continue;
++                    }
++                    layers[i].present=1;
++                    layers[i].width=native_legacy_surface_width(candidate);
++                    layers[i].height=native_legacy_surface_height(candidate);
++                    layers[i].stride=native_legacy_surface_stride(candidate);
++                    layers[i].allocation=native_legacy_surface_allocation(candidate);
++                    layers[i].format=native_legacy_surface_format(candidate);
++                    layers[i].planes=native_legacy_surface_planes(candidate);
++                    IOMemoryDescriptor *candidateMemory=native_legacy_surface_descriptor(candidate);
++                    if(candidateMemory && candidateMemory->metaCast("IOMemoryDescriptor")) {
++                        layers[i].memory=1;
++                        layers[i].descriptorBytes=candidateMemory->getLength();
+                     }
+                 }
+-            }
+-        }
+-        if(!accepted && reason==2 && !surface && enabled==1) {
+-            // No surface in any slot and every updated layer disabled over black: present a blank screen.
+-            OSObject *none[4]={};memcpy(none,bytes+kRequestSurfaces,sizeof(none));
+-            uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+-            bool options=true;for(unsigned offset=kRequestOptions;offset<=kRequestOptions+8;offset+=4)options=options && word(offset)==0;
+-            if(!none[0] && !none[1] && !none[2] && !none[3] && width && height && options &&
+-               word(kRequestDims)==width && word(kRequestDims+4)==height && native_legacy_blank_state(word(kRequestMasks),word(kRequestMasks+4),word(kRequestMasks+8))) {
+-                reason=5;accepted=true;
++                for(unsigned i=0;i<4;++i)
++                    if((active&(1U<<i)) && !layers[i].present)layersValid=false;
++                int largest=-1;uint64_t largestArea=0;
++                for(unsigned i=0;i<4;++i) {
++                    if(!(active&(1U<<i)) || !layers[i].present)continue;
++                    const uint64_t area=layers[i].width*layers[i].height;
++                    if(area>largestArea) {largestArea=area;largest=(int)i;}
++                }
++                if(layersValid) {
++                    const int selected=native_legacy_select_scanout_layer(layers,active,width,height,1);
++                    if(selected>=0) {
++                        reason=0;accepted=true;surface=surfaces[selected];
++                        const uint32_t format=layers[selected].format;
++                        countFormat(nativeHalf(format,layers[selected].planes)?2:format==0x26424741?1:0);
++                    } else if(active && native_legacy_layer_overlay_only(layers,active,width,height)) {
++                        reason=6;accepted=true;
++                        for(unsigned i=0;i<4;++i)
++                            if(active&(1U<<i)) {surface=surfaces[i];break;}
++                    } else if(!active && surfacesNull &&
++                              native_legacy_blank_state(updated,disabled,background)) {
++                        reason=5;accepted=true;surface=nullptr;
++                    }
++                }
++                if(!accepted && largest>=0) {
++                    IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surfaces[largest]);
++                    native_legacy_surface_rejected(layers[largest].width,layers[largest].height,
++                        layers[largest].format,layers[largest].planes,layers[largest].stride,
++                        layers[largest].allocation,memory?memory->getLength():0);
++                }
+             }
+         }
+         if(accepted){
+@@ -2090,7 +2356,21 @@ public:
+ #endif
+             if(reason==5){gPanelBlanked=true;__atomic_store_n(&native_legacy_panel_off,1u,__ATOMIC_RELEASE);}
+             else if(reason==0){gPanelBlanked=false;__atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);}
+-            addValidated(request);stat(0);note(1,-1,request);const unsigned depth=validatedCount();if(depth>native_legacy_swapstat[15])native_legacy_swapstat[15]=depth;}
++            addValidated(request);stat(0);note(1,-1,request);const unsigned depth=validatedCount();if(depth>native_legacy_swapstat[15])native_legacy_swapstat[15]=depth;
++            // Remember exactly what was accepted: the kick may read a request the client has already rewritten.
++            const int slot=acceptedIndex(request);
++            if(slot>=0) {
++                uint32_t acceptedWidth=0,acceptedHeight=0;getDisplayDimensions(&acceptedWidth,&acceptedHeight);
++                acceptedMasks[slot][0]=updated;acceptedMasks[slot][1]=disabled;acceptedMasks[slot][2]=background;
++                for(unsigned i=0;i<4;++i) {
++                    OSObject *fresh=surfaces[i];
++                    if(fresh)fresh->retain();
++                    if(acceptedSurfaces[slot][i])acceptedSurfaces[slot][i]->release();
++                    acceptedSurfaces[slot][i]=fresh;
++                }
++                acceptedDims[slot][0]=acceptedWidth;acceptedDims[slot][1]=acceptedHeight;
++                native_legacy_kick_probe[0]=native_legacy_kick_probe[0]+1;
++            }}
+         else removeValidated(request);
+         native_legacy_swap_validation_observed(accepted,reason,request,surface);return accepted;
+     }
+diff --git a/NativeLegacyLayers.h b/NativeLegacyLayers.h
+new file mode 100644
+index 0000000..40ccdab
+--- /dev/null
++++ b/NativeLegacyLayers.h
+@@ -0,0 +1,137 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++#include <stdint.h>
++#include "NativeLegacyRequest.h"
++
++// The legacy request names up to four IOSurface layers with the update and
++// disable masks; bit 31 is the background pseudo-layer. A swap can carry a
++// full-screen root and small overlays (the cursor) at the same time, so the
++// scanout root is selected from the active layers instead of assuming slot 0.
++enum { kNativeLegacyLayerCount = 4 };
++
++typedef struct NativeLegacyLayerGeometry {
++    uint64_t width, height, stride, allocation, descriptorBytes;
++    uint32_t format, planes;
++    int present;   // surface is non-null and an IOSurface
++    int memory;    // descriptor is non-null and an IOMemoryDescriptor
++} NativeLegacyLayerGeometry;
++
++static inline uint64_t native_legacy_layer_bytes_per_pixel(uint32_t format) {
++    if (format == 0x52476841U) return 8;   // 'RGhA', half-float RGBA
++    if (format == 0x42475241U || format == 0x26424741U) return 4;
++    return 0;
++}
++
++static inline uint32_t native_legacy_active_layers(uint32_t updated,
++    uint32_t disabled) {
++    return (updated & ~disabled) & 0x0000000fU;
++}
++
++// Masks name layers, not counts. Unknown bits and a disabled layer that was not
++// updated are refused. An updated background carries only an opaque RGB value;
++// without it the background must stay black.
++static inline int native_legacy_layer_masks_valid(uint32_t updated,
++    uint32_t disabled, uint32_t background) {
++    const uint32_t known = 0x8000000fU;
++    if (((updated | disabled) & ~known) || (disabled & ~updated)) return 0;
++    if (updated & 0x80000000U)
++        return (disabled & 0x80000000U) && background == 0xff000000U;
++    return background == 0;
++}
++
++// A scanout root may be backed at a different pixel scale than the panel: the
++// render server allocates 2x/3x surfaces and the copy path samples them onto
++// the panel. Keep the panel's exact aspect ratio and accept a factor of four
++// in either direction. Both 8-bit spellings are copied directly; a half-float
++// root is only a candidate where the caller can convert it.
++static inline int native_legacy_layer_scanout_candidate(
++    const NativeLegacyLayerGeometry *layer, uint32_t panelWidth,
++    uint32_t panelHeight, int allowHalf) {
++    if (!layer || !layer->present || !layer->memory) return 0;
++    if (!panelWidth || !panelHeight || panelWidth > 16384 || panelHeight > 16384)
++        return 0;
++    if (!layer->width || !layer->height ||
++        layer->width > 16384 || layer->height > 16384)
++        return 0;
++    const int bgra = (layer->format == 0x42475241U && !layer->planes) ||
++                     (layer->format == 0x26424741U && layer->planes <= 1);
++    const int half = layer->format == 0x52476841U && !layer->planes;
++    if (!bgra && !(allowHalf && half)) return 0;
++    if (layer->width * panelHeight != layer->height * panelWidth) return 0;
++    if (layer->width > (uint64_t)panelWidth * 4 ||
++        layer->height > (uint64_t)panelHeight * 4 ||
++        (uint64_t)panelWidth > layer->width * 4 ||
++        (uint64_t)panelHeight > layer->height * 4)
++        return 0;
++    return native_legacy_surface_bounds((uint32_t)layer->width,
++        (uint32_t)layer->height, layer->stride, layer->allocation,
++        layer->descriptorBytes);
++}
++
++// The largest active candidate wins; an equal area keeps the lower layer.
++// Returns -1 when the swap carries no root (for example a cursor-only update).
++static inline int native_legacy_select_scanout_layer(
++    const NativeLegacyLayerGeometry *layers, uint32_t activeMask,
++    uint32_t panelWidth, uint32_t panelHeight, int allowHalf) {
++    int selected = -1;
++    uint64_t largest = 0;
++    for (unsigned i = 0; i < kNativeLegacyLayerCount; ++i) {
++        if (!(activeMask & (1U << i)) ||
++            !native_legacy_layer_scanout_candidate(&layers[i], panelWidth,
++                panelHeight, allowHalf))
++            continue;
++        const uint64_t area = layers[i].width * layers[i].height;
++        if (area > largest) {
++            largest = area;
++            selected = (int)i;
++        }
++    }
++    return selected;
++}
++
++// A swap without a scanout root is presented by leaving the last root frame
++// on the scanout and retiring the request. Only small active layers (the
++// cursor) may take this path; a near-fullscreen malformed root is not an
++// overlay and must continue to be rejected.
++static inline int native_legacy_layer_overlay_only(
++    const NativeLegacyLayerGeometry *layers, uint32_t activeMask,
++    uint32_t panelWidth, uint32_t panelHeight) {
++    if (!activeMask) return 0;
++    for (unsigned i = 0; i < kNativeLegacyLayerCount; ++i) {
++        if (!(activeMask & (1U << i))) continue;
++        if (!layers[i].present || !layers[i].memory) return 0;
++        if (layers[i].width * 2 > panelWidth ||
++            layers[i].height * 2 > panelHeight)
++            return 0;
++    }
++    return 1;
++}
++
++// WindowServer rotates root surfaces and redraws only the damaged rectangle
++// into the surface it submits, as if that surface still held the frame shown
++// last. Copy the completed frame into every other cached root of the same
++// geometry before the swap completes; the compositor does not draw while its
++// swap is pending, so those surfaces are idle.
++typedef struct NativeLegacyForwardGeometry {
++    uint64_t stride, width, height;
++    uint32_t format;
++} NativeLegacyForwardGeometry;
++
++static inline int native_legacy_forward_compatible(
++    const NativeLegacyForwardGeometry *shown,
++    const NativeLegacyForwardGeometry *other) {
++    if (!shown || !other) return 0;
++    if (!shown->stride || !shown->width || !shown->height || !shown->format)
++        return 0;
++    return shown->stride == other->stride && shown->width == other->width &&
++           shown->height == other->height && shown->format == other->format;
++}
++
++// Copy the visible pixels of each row, leaving any row padding untouched.
++static inline void native_legacy_forward_rows(void *destination,
++    const void *source, uint64_t stride, uint64_t rowBytes, uint64_t rows) {
++    uint8_t *out = (uint8_t *)destination;
++    const uint8_t *in = (const uint8_t *)source;
++    for (uint64_t y = 0; y < rows; ++y)
++        __builtin_memcpy(out + y * stride, in + y * stride, rowBytes);
++}
+diff --git a/NativeLegacyRequest.h b/NativeLegacyRequest.h
+index 0013145..fead349 100644
+--- a/NativeLegacyRequest.h
++++ b/NativeLegacyRequest.h
+@@ -161,6 +161,87 @@ static inline int native_legacy_copy_pixels(volatile void *destination,
+     return 1;
+ }
+ 
++// The scanout root can be backed at a different pixel scale than the panel
++// (the render server allocates 2x/3x surfaces). Sample the visible source
++// rectangle onto the panel with a nearest-neighbour walk; a half-float source
++// is converted to BGRA on the way. Destination rows are always the panel
++// width. Pixel bytes are 8 when halfToByte is given, 4 otherwise.
++static inline int native_legacy_copy_scaled_layout(volatile void *destination,
++    uint64_t destinationBytes, uint64_t destinationStride,
++    uint32_t destinationWidth, uint32_t destinationHeight, const void *source,
++    uint64_t sourceBytes, uint64_t sourceStride, uint32_t sourceWidth,
++    uint32_t sourceHeight, const uint8_t *halfToByte) {
++    uintptr_t dst = (uintptr_t)destination, src = (uintptr_t)source;
++    const uint64_t pixelBytes = halfToByte ? 8 : 4;
++    if (!dst || !src || (dst & 3) || (destinationStride & 3)) return 0;
++    if (!native_legacy_surface_bounds(destinationWidth, destinationHeight,
++            destinationStride, destinationBytes, destinationBytes))
++        return 0;
++    if (!sourceWidth || !sourceHeight || sourceWidth > 16384 ||
++        sourceHeight > 16384)
++        return 0;
++    if (sourceStride < (uint64_t)sourceWidth * pixelBytes ||
++        sourceStride > UINT64_MAX / sourceHeight)
++        return 0;
++    if (sourceBytes < sourceStride * sourceHeight) return 0;
++    if (destinationBytes > UINTPTR_MAX || sourceBytes > UINTPTR_MAX ||
++        dst > UINTPTR_MAX - destinationBytes ||
++        src > UINTPTR_MAX - sourceBytes) return 0;
++    return 1;
++}
++
++static inline int native_legacy_copy_scaled(volatile void *destination,
++    uint64_t destinationBytes, uint64_t destinationStride,
++    uint32_t destinationWidth, uint32_t destinationHeight, const void *source,
++    uint64_t sourceBytes, uint64_t sourceStride, uint32_t sourceWidth,
++    uint32_t sourceHeight, const uint8_t *halfToByte) {
++    if (!native_legacy_copy_scaled_layout(destination, destinationBytes,
++            destinationStride, destinationWidth, destinationHeight, source,
++            sourceBytes, sourceStride, sourceWidth, sourceHeight, halfToByte))
++        return 0;
++    const uintptr_t dst = (uintptr_t)destination, src = (uintptr_t)source;
++    const uint64_t step = sourceWidth / destinationWidth;
++    const uint64_t fraction = sourceWidth % destinationWidth;
++    for (uint32_t row = 0; row < destinationHeight; ++row) {
++        const uint64_t sourceRow =
++            (uint64_t)row * sourceHeight / destinationHeight;
++        const unsigned char *in =
++            (const unsigned char *)(src + sourceRow * sourceStride);
++        volatile uint32_t *out =
++            (volatile uint32_t *)(dst + (uint64_t)row * destinationStride);
++        uint64_t column = 0, remainder = 0;
++        if (!halfToByte) {
++            for (uint32_t x = 0; x < destinationWidth; ++x) {
++                uint32_t value;
++                __builtin_memcpy(&value, in + column * 4, 4);
++                out[x] = value;
++                column += step;
++                remainder += fraction;
++                if (remainder >= destinationWidth) {
++                    ++column;
++                    remainder -= destinationWidth;
++                }
++            }
++        } else {
++            for (uint32_t x = 0; x < destinationWidth; ++x) {
++                const uint16_t *rgba = (const uint16_t *)(in + column * 8);
++                const uint32_t r = rgba[0], g = rgba[1], b = rgba[2];
++                const uint32_t rv = (r & 0x8000) ? 0 : halfToByte[r];
++                const uint32_t gv = (g & 0x8000) ? 0 : halfToByte[g];
++                const uint32_t bv = (b & 0x8000) ? 0 : halfToByte[b];
++                out[x] = 0xff000000u | (rv << 16) | (gv << 8) | bv;
++                column += step;
++                remainder += fraction;
++                if (remainder >= destinationWidth) {
++                    ++column;
++                    remainder -= destinationWidth;
++                }
++            }
++        }
++    }
++    return 1;
++}
++
+ // Differential copy for the slow scanout memory: only 64-byte blocks that differ from the previous frame (kept in an ordinary
+ // cached shadow buffer, rows packed at width*4) are stored to the device mapping. The shadow must start from a full copy
+ // (valid=0 copies everything). Returns the number of bytes stored, or UINT64_MAX when the geometry needs the plain copy.
