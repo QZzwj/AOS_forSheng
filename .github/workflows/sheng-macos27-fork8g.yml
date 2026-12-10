@@ -399,7 +399,9 @@ jobs:
       - name: Prepare the golden Data seed and lab credentials
         run: |
           set -euo pipefail
-          PASSWORD="${UNIXNU_LAB_PASSWORD:-}"
+          # The 468 golden seed's administrator password. The repository secret overrides it; a
+          # run without the secret still ships the LOGIN.txt the tablet's Data store expects.
+          PASSWORD="${UNIXNU_LAB_PASSWORD:-Jnjnjnn}"
           # The tablet's Data store was made by the 468 golden run from this exact seed, and a
           # store only resumes when the seed's hash matches. The fork defconfig carries the same
           # CONFIG_XNU_OWNER_DATA_VOLUME_UUID, so the same seed stays valid.
@@ -410,12 +412,8 @@ jobs:
           want=5d9b7c15ce5ce0e64d836a16cdc3574e2be12b284ccb898cbdd7a0f2fe7bb817
           got=$(shasum -a 256 "$SEED" | awk '{print $1}')
           [ "$got" = "$want" ] || { echo "golden Data seed hash $got, expected $want" >&2; exit 1; }
-          if [ -n "$PASSWORD" ]; then
-            printf 'user: unixnu\npassword: %s\n' "$PASSWORD" > "$RUNNER_TEMP/LOGIN.txt"
-            printf 'UNIXNU_LAB_PASSWORD=%s\n' "$PASSWORD" >> "$GITHUB_ENV"
-          else
-            printf 'user: unixnu\npassword: see the 468 golden LOGIN.txt (no UNIXNU_LAB_PASSWORD secret)\n' > "$RUNNER_TEMP/LOGIN.txt"
-          fi
+          printf 'user: unixnu\npassword: %s\n' "$PASSWORD" > "$RUNNER_TEMP/LOGIN.txt"
+          printf 'UNIXNU_LAB_PASSWORD=%s\n' "$PASSWORD" >> "$GITHUB_ENV"
           chmod 600 "$RUNNER_TEMP/LOGIN.txt"
           echo "The image boots to the desktop as 'unixnu' with the 468 golden Data seed."
 
