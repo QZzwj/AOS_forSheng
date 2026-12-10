@@ -15,9 +15,10 @@ name: sheng macOS 27.3 fork 8G image
 # consumes exactly these keys (memory_size / memory_floor / memory_excluded / memory_outside);
 # DarwinBoot's WindowSize.h accepts 0x180000000 and MemoryWindow.h treats a missing floor as none.
 #
-# The GPU backend is m2v (metal2vulkan + Turnip + Shader Cache.app): it is the backend the old
-# 468 line proved on this family, and the fork still resolves UNIXNU_GPU_BACKEND over board.toml
-# (tests/build/test_gpu_backend.py).
+# The GPU backend is a dispatch input. m2v is the backend the old 468 line proved on this
+# family; native is the backend the fork line verifies on 12 GiB and the board.toml default.
+# native builds from a UniXNU/NativeMetal checkout placed at <work>/NativeMetal, where
+# build-native-metal-plugin.py looks for it (see the checkout step below).
 #
 # The Data seed is the 468 golden seed: the fork defconfig carries the same
 # CONFIG_XNU_OWNER_DATA_VOLUME_UUID (79157BD4-6A8C-45D6-A0EB-11FEA89BDE46), so the macOS Data
@@ -473,6 +474,20 @@ jobs:
           print(f'{dropped} AEA archives dropped, {kept} kept')
           PY
           df -g /
+
+      # build-native-metal-plugin.py looks for the NativeMetal checkout at
+      # <work>/NativeMetal (ROOT.parent / 'NativeMetal'), i.e. a sibling of the work tree:
+      # the same place the 12 GiB unit keeps it. Pin upstream main so the bundle matches the
+      # 2026-12-07 core (4655b88d) instead of drifting with every merge.
+      - name: Check out the native graphics sources
+        if: inputs.gpu_backend == 'native'
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/NativeMetal
+          ref: e6fc48081f8ccf01c17d11fe4aabb98128549158
+          path: UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/NativeMetal
+          submodules: false
+          persist-credentials: false
 
       - name: Build the images
         id: build-images
