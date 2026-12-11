@@ -219,19 +219,19 @@ jobs:
                        '{"DRAM bank 1 high", 0x8C0000000, 0x140000000,')
           # Bank fragments outside the static map are not given to UEFI on this unit: the
           # 8 GiB bank 1 has an inaccessible gap that the loader must not clear.
-          replace_once("""  // Add bank fragments omitted by the static map, including the 30 MiB high run.
-  for (UINTN I = 0; I < Count; I++) {
-    if (!ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){mPrepared[I].Address,
-        mPrepared[I].Address + mPrepared[I].Length}, SHENG_WORK_LIMIT)) { return; }
-  }
-  for (UINTN I = 0; I < FreeCount; I++) {
-    UINT64 Base = (Free[I].Base + 0xfff) & ~0xfffULL;
-    UINT64 End = MIN (Free[I].End, 0xb00000000ULL) & ~0xfffULL;
-    if (Base >= End) { continue; }
-    if (!ShengAppend (ShengFreeDescriptor (), Base, End, &Count)) { return; }
-  }
-""", """  // The 8 GiB unit keeps the static map: fragments outside it stay out of UEFI.
-""")
+          old_loop = ('  // Add bank fragments omitted by the static map, including the 30 MiB high run.\n'
+                      '  for (UINTN I = 0; I < Count; I++) {\n'
+                      '    if (!ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){mPrepared[I].Address,\n'
+                      '        mPrepared[I].Address + mPrepared[I].Length}, SHENG_WORK_LIMIT)) { return; }\n'
+                      '  }\n'
+                      '  for (UINTN I = 0; I < FreeCount; I++) {\n'
+                      '    UINT64 Base = (Free[I].Base + 0xfff) & ~0xfffULL;\n'
+                      '    UINT64 End = MIN (Free[I].End, 0xb00000000ULL) & ~0xfffULL;\n'
+                      '    if (Base >= End) { continue; }\n'
+                      '    if (!ShengAppend (ShengFreeDescriptor (), Base, End, &Count)) { return; }\n'
+                      '  }\n')
+          new_loop = '  // The 8 GiB unit keeps the static map: fragments outside it stay out of UEFI.\n'
+          replace_once(old_loop, new_loop)
           path.write_text(text)
           print('MemoryMapLib.c: bank 1 fits 0x880000000..0xA00000000 and the fragment pass is gone')
           PY
