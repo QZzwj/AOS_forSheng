@@ -295,8 +295,8 @@ jobs:
           # An 8 GiB unit that starts from an empty userdata needs the Data initialization
           # entry: take payload.install out of the remove list so the payload offers
           # "Initialize macOS Data and boot".
-          replace_once('"remove" = ["payload.install", ',
-                       '"remove" = [')
+          replace_once('"remove" = ["payload.install", "payload.skip_setup_tool", ',
+                       '"remove" = ["payload.skip_setup_tool", ')
 
           path.write_text(text)
           print('board.toml: macOS memory window set to 6 GiB / no floor / 64 outside ranges')
@@ -304,7 +304,7 @@ jobs:
           grep -n -E 'owned_memory|vm_compression|panic_screen|gpu_backend' UniXNU-sheng/board.toml | tail -n 20
           ! grep -q '"owned_memory_floor"' UniXNU-sheng/board.toml
           grep -n '"remove"' UniXNU-sheng/board.toml
-          ! grep -q '"remove" = \["payload.install"' UniXNU-sheng/board.toml
+          ! grep -q '"remove" = \["payload.install", "payload.skip_setup_tool"' UniXNU-sheng/board.toml
 
       - name: Record the checked out revisions
         run: |
