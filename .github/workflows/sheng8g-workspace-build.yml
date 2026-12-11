@@ -197,12 +197,19 @@ jobs:
           replace_once('"vm_compression_limit=655360", ', '')
           replace_once('"panic_screen" = true', '"panic_screen" = false')
           replace_once('"fingerprint" = true', '"fingerprint" = false')
+          # This unit starts from an empty userdata: keep the Data initialization entry
+          # (the 12 GiB workspace removes payload.install because its Data store already
+          # exists), so the payload offers "Initialize macOS Data and boot".
+          replace_once('"remove" = ["payload.install", ',
+                       '"remove" = [')
 
           path.write_text(text)
           print('board.toml: macOS memory window set to 6 GiB / no floor / 64 outside ranges')
           PY
           grep -n -E 'owned_memory|vm_compression|panic_screen' UniXNU-sheng/board.toml | tail -n 12
           ! grep -q '"owned_memory_floor"' UniXNU-sheng/board.toml
+          grep -n '"remove"' UniXNU-sheng/board.toml
+          ! grep -q '"remove" = \["payload.install"' UniXNU-sheng/board.toml
 
       - name: Use this unit's own firmware inputs
         working-directory: workspace
