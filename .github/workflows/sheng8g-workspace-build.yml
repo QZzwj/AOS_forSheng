@@ -130,6 +130,38 @@ jobs:
           python3 scripts/sync-workspace.py --restore --skip-edk2-submodules
           python3 scripts/sync-workspace.py --verify
 
+      - name: Patch the reboot-reason mark
+        working-directory: workspace
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          # boot_reset_arm() marks the PMIC SDAM reboot-reason cell (byte 0x48, bits 7:1,
+          # bootloader = 2) whenever the inherited watchdog argument or autoreset=<s> is on
+          # the command line. The macOS profile passes the inherited watchdog argument on
+          # every boot, so the cell stayed marked after a clean start and ABL read the
+          # reason as 2 on the next one: "BootReason:2 / Fastboot=1 / Launching fastboot"
+          # instead of the system. Keep the mark for autoreset only.
+          path = Path('UniXNU-sheng/package/BootLog.c')
+          text = path.read_text()
+          before = 'if (&boot_reset_mark_bootloader) boot_reset_mark_bootloader(boot_log_reset_mark'
+          after = 'if (autoreset && &boot_reset_mark_bootloader) boot_reset_mark_bootloader(boot_log_reset_mark'
+          if text.count(before) != 1:
+              raise SystemExit(str(path) + ': expected one mark call, found ' + str(text.count(before)))
+          path.write_text(text.replace(before, after))
+          print(str(path) + ': reboot-reason cell is marked only for autoreset runs')
+          PY
+          git -C UniXNU-sheng diff --stat
+
+      - name: Apply the layered scanout patch
+        run: |
+          set -euo pipefail
+          P="$GITHUB_WORKSPACE/.github/patches/gop-scanout-layer-8g.patch"
+          git -C workspace/UniXNU/drivers/GopFramebuffer apply --check "$P"
+          git -C workspace/UniXNU/drivers/GopFramebuffer apply "$P"
+          git -C workspace/UniXNU/drivers/GopFramebuffer diff --stat
+
       - name: Apply the 8G memory window
         working-directory: workspace
         run: |
@@ -237,6 +269,45 @@ jobs:
           PY
           grep -n "DRAM bank 1" uefi-sheng/Platforms/Xiaomi/shengPkg/Library/MemoryMapLib/MemoryMapLib.c
 
+      - name: Keep the PMIC reboot reason on normal boot
+        working-directory: workspace
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          path = Path('uefi-sheng/Platforms/Xiaomi/shengPkg/Library/ShengPlatformSecLib/ShengPlatformSecLib.c')
+          text = path.read_text()
+          pattern = re.compile(
+              r'Mark = br_set_bootloader \(\(volatile uint32_t \*\)\(UINTN\)0xc440000,\s*\n'
+              r'\s*\(volatile uint32_t \*\)\(UINTN\)0xc500000,\s*\n'
+              r'\s*&Arbiter, Found\.apid, &Before, &After\);')
+          if len(pattern.findall(text)) != 1:
+              raise SystemExit('ShengPlatformSecLib.c: expected exactly one br_set_bootloader call')
+          replacement = '''\
+          Mark = br_read8 ((volatile uint32_t *)(UINTN)0xc440000, &Arbiter, Found.apid,
+                               BR_REBOOT_CELL, &Before);
+              if (Mark == 0) {
+                After = (uint8_t)(Before & 1u);
+                if (After != Before) {
+                  Mark = br_write8 ((volatile uint32_t *)(UINTN)0xc500000, Found.apid,
+                                    BR_REBOOT_CELL, After);
+                  if (Mark == 0) {
+                    Mark = br_read8 ((volatile uint32_t *)(UINTN)0xc440000, &Arbiter, Found.apid,
+                                     BR_REBOOT_CELL, &Before);
+                    if (Mark == 0 && Before != After) {
+                      Mark = 40;
+                    }
+                  } else {
+                    Mark = 20 + Mark;
+                  }
+                }
+              }'''
+          path.write_text(pattern.sub(lambda match: replacement, text, count=1))
+          print('sheng SEC now leaves the PMIC reboot reason at normal boot')
+          PY
+          sed -n '12,52p' uefi-sheng/Platforms/Xiaomi/shengPkg/Library/ShengPlatformSecLib/ShengPlatformSecLib.c
+
       - name: Name the Data seed administrator
         working-directory: workspace
         run: |
@@ -285,6 +356,32 @@ jobs:
             workspace/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/mesa-tu-macos27
             workspace/UniXNU-sheng/drivers/Ath12kWifi/deps
             workspace/UniXNU-sheng/.cache/firmware
+
+      - name: Restore the Mesa cross file
+        run: |
+          set -euo pipefail
+          python3 - <<'PYTHON'
+          import subprocess
+          from pathlib import Path
+          build = Path('workspace/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build')
+          ninja = build / 'mesa-tu-macos27' / 'build.ninja'
+          cross = build / 'mesa-tu-macos27.cross'
+          if not ninja.is_file() or cross.is_file():
+              print('Mesa build directory absent or cross file already present; nothing to do')
+              raise SystemExit(0)
+          read = lambda *cmd: subprocess.check_output(cmd, text=True).strip()
+          sdk = read('xcrun', '--sdk', 'macosx', '--show-sdk-path')
+          find = lambda tool: read('xcrun', '--sdk', 'macosx', '--find', tool)
+          flags = ['-target', 'arm64e-apple-macos27.0', '-isysroot', sdk, '-fstack-protector-strong']
+          cross.write_text(
+              '[binaries]\nc = %r\ncpp = %r\nobjc = %r\nar = %r\nstrip = %r\npkg-config = \'/usr/bin/false\'\n'
+              % (find('clang'), find('clang++'), find('clang'), find('ar'), find('strip')) +
+              "[host_machine]\nsystem = 'darwin'\ncpu_family = 'aarch64'\ncpu = 'arm64'\nendian = 'little'\n"
+              "[properties]\nneeds_exe_wrapper = true\n[built-in options]\n" +
+              ''.join('%s = %r\n' % (k, flags) for k in ('c_args', 'cpp_args', 'objc_args', 'c_link_args',
+                                                          'cpp_link_args', 'objc_link_args')))
+          print(f'wrote {cross} for the restored Mesa build directory')
+          PYTHON
 
       - name: Install build tools
         run: |
