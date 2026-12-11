@@ -164,6 +164,79 @@ jobs:
           grep -n -E 'owned_memory|vm_compression|panic_screen' UniXNU-sheng/board.toml | tail -n 12
           ! grep -q '"owned_memory_floor"' UniXNU-sheng/board.toml
 
+      - name: Use this unit's own firmware inputs
+        working-directory: workspace
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          path = Path('UniXNU-sheng/board.toml')
+          text = path.read_text()
+          start = text.index('["firmware"."image"]')
+          end = text.index('\n[', start + 1)
+          section = text[start:end]
+
+          def swap(key, value):
+              global section
+              pattern = re.compile(r'^"%s" = .*$' % re.escape(key), re.M)
+              if len(pattern.findall(section)) != 1:
+                  raise SystemExit(f'firmware.image: expected one {key}')
+              section = pattern.sub(f'"{key}" = {value}', section)
+
+          swap('url', '"https://github.com/${{ github.repository }}/releases/download/firmware-inputs-306/sheng306-inputs.tgz"')
+          swap('sha256', '"93cfdbf348172f10a8c995616c85f62e842f09088f61f179d98b59f7a1a06cdb"')
+          swap('md5', '"8e01c404f9be0821c615585e5a44983d"')
+          swap('bytes', '59724983')
+          path.write_text(text[:start] + section + text[end:])
+          print('board.toml: firmware inputs now come from this unit\'s OS3.0.306.0.WNXCNXM package')
+          PY
+          grep -n -A6 '\["firmware"\."image"\]' UniXNU-sheng/board.toml | head -12
+
+      - name: Fit the firmware memory map to 8 GiB
+        working-directory: workspace
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path('uefi-sheng/Platforms/Xiaomi/shengPkg/Library/MemoryMapLib/MemoryMapLib.c')
+          text = path.read_text()
+
+          def replace_once(old, new):
+              global text
+              count = text.count(old)
+              if count != 1:
+                  raise SystemExit(f'MemoryMapLib.c: expected one {old!r}, found {count}')
+              text = text.replace(old, new, 1)
+
+          # The 12 GiB unit's bank 1 runs to 0xB00000000; this unit ends at 0xA00000000.
+          replace_once('{"DRAM bank 1 low", 0x880000000, 0x39D00000,',
+                       '{"DRAM bank 1 low", 0x880000000, 0x3B300000,')
+          replace_once('  {"DRAM bank 1 mid", 0x8B9F00000, 0x01E00000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},\n', '')
+          replace_once('{"DRAM bank 1 high", 0x8C0000000, 0x240000000,',
+                       '{"DRAM bank 1 high", 0x8C0000000, 0x140000000,')
+          # Bank fragments outside the static map are not given to UEFI on this unit: the
+          # 8 GiB bank 1 has an inaccessible gap that the loader must not clear.
+          replace_once("""  // Add bank fragments omitted by the static map, including the 30 MiB high run.
+  for (UINTN I = 0; I < Count; I++) {
+    if (!ShengCut (Free, &FreeCount, (SHENG_RAM_RANGE){mPrepared[I].Address,
+        mPrepared[I].Address + mPrepared[I].Length}, SHENG_WORK_LIMIT)) { return; }
+  }
+  for (UINTN I = 0; I < FreeCount; I++) {
+    UINT64 Base = (Free[I].Base + 0xfff) & ~0xfffULL;
+    UINT64 End = MIN (Free[I].End, 0xb00000000ULL) & ~0xfffULL;
+    if (Base >= End) { continue; }
+    if (!ShengAppend (ShengFreeDescriptor (), Base, End, &Count)) { return; }
+  }
+""", """  // The 8 GiB unit keeps the static map: fragments outside it stay out of UEFI.
+""")
+          path.write_text(text)
+          print('MemoryMapLib.c: bank 1 fits 0x880000000..0xA00000000 and the fragment pass is gone')
+          PY
+          grep -n "DRAM bank 1" uefi-sheng/Platforms/Xiaomi/shengPkg/Library/MemoryMapLib/MemoryMapLib.c
+
       - name: Name the Data seed administrator
         working-directory: workspace
         run: |
