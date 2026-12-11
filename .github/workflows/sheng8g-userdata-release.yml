@@ -1,0 +1,66 @@
+name: sheng8g-userdata-release
+
+# Moves the split userdata-root image of a sheng8g build from Actions artifacts to a release,
+# so it can be pulled through a mirror. It rebuilds nothing and never talks to a device.
+#
+# The fork8g workflow uploads the zstd-compressed userdata-root.img as sheng8g-userdata-N
+# artifacts (three 2000 MiB parts each, every artifact under GitHub's 10 GB limit). This job
+# downloads them and publishes every part as a release asset under 2 GiB.
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Run ID that produced sheng8g-userdata-*
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Download the userdata artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          found=0
+          for n in 1 2 3 4 5 6 7 8; do
+            if gh run download "${{ inputs.run_id }}" -R "${{ github.repository }}" -n "sheng8g-userdata-$n" -D dist 2>/dev/null; then
+              found=$((found + 1))
+              echo "downloaded sheng8g-userdata-$n"
+            fi
+          done
+          [ "$found" -gt 0 ] || { echo "::error::no sheng8g-userdata-* artifact in run ${{ inputs.run_id }}"; exit 1; }
+          find dist -type f -printf '%s %p\n' | sort -nr
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="userdata-${{ inputs.run_id }}"
+          BODY=$(cat <<'EOF'
+          Split userdata-root image of this run, after `zstd -T0 -9 --long=27`.
+
+          Join and unpack:
+
+          ```
+          cat userdata-root.img.zst.part-* > userdata-root.img.zst
+          shasum -a 256 -c USERDATA.sha256
+          zstd -d userdata-root.img.zst -o userdata-root.img
+          ```
+
+          `userdata-root.img` is the root image (OS, SystemOS, App and their .vroot tables). Expand it to
+          the full partition geometry with the device repository's `scripts/make-userdata-full.py` before
+          flashing it to userdata.
+          EOF
+          )
+          gh release create "$TAG" -R "${{ github.repository }}" -t "userdata for run ${{ inputs.run_id }}" -n "$BODY" dist/*
+          echo "https://github.com/${{ github.repository }}/releases/download/$TAG/" >> "$GITHUB_STEP_SUMMARY"
