@@ -123,6 +123,14 @@ jobs:
           path: workspace
           persist-credentials: false
 
+      - name: Check out the builder
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.sha }}
+          path: builder
+          persist-credentials: false
+
       - name: Restore the pinned repositories
         working-directory: workspace
         run: |
@@ -157,7 +165,7 @@ jobs:
       - name: Apply the layered scanout patch
         run: |
           set -euo pipefail
-          P="$GITHUB_WORKSPACE/.github/patches/gop-scanout-layer-8g.patch"
+          P="$GITHUB_WORKSPACE/builder/.github/patches/gop-scanout-layer-8g.patch"
           git -C workspace/UniXNU/drivers/GopFramebuffer apply --check "$P"
           git -C workspace/UniXNU/drivers/GopFramebuffer apply "$P"
           git -C workspace/UniXNU/drivers/GopFramebuffer diff --stat
