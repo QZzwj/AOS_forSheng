@@ -1,0 +1,77 @@
+name: sheng8g-userdata-release-fast
+
+# Moves the split userdata-root image of a sheng8g build from Actions artifacts to a release
+# with a parallel (aria2c) download, so the mirror can serve it to a mainland connection.
+# The artifact host is slow for a single connection even from a runner; sixteen connections
+# pull the same zip several times faster. It rebuilds nothing and never talks to a device.
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Run ID that produced sheng8g-userdata-*
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Install aria2
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq aria2 unzip
+
+      - name: Download the userdata artifacts in parallel
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          ids=$(gh api "repos/${{ github.repository }}/actions/runs/${{ inputs.run_id }}/artifacts" \
+                --jq '.artifacts[] | select(.name|startswith("sheng8g-userdata-")) | "\(.id) \(.name)"')
+          [ -n "$ids" ] || { echo "::error::no sheng8g-userdata-* artifact in run ${{ inputs.run_id }}"; exit 1; }
+          echo "$ids"
+          while read -r id name; do
+            [ -n "$id" ] || continue
+            url="https://api.github.com/repos/${{ github.repository }}/actions/artifacts/$id/zip"
+            loc=$(curl -s -o /dev/null -D - -H "Authorization: Bearer $GH_TOKEN" "$url" \
+                  | awk 'tolower($1)=="location:"{print $2}' | tr -d '\r')
+            [ -n "$loc" ] || { echo "::error::no redirect for $name"; exit 1; }
+            echo "downloading $name with 16 connections"
+            aria2c -x 16 -s 16 -k 4M --summary-interval=30 --console-log-level=warn \
+                   -d dist -o "$name.zip" "$loc"
+            unzip -o -q "dist/$name.zip" -d dist
+            rm -f "dist/$name.zip"
+          done <<< "$ids"
+          find dist -type f -printf '%s %p\n' | sort -nr
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="userdata-${{ inputs.run_id }}"
+          BODY=$(cat <<'EOF'
+          Split userdata-root image of this run, after `zstd -T0 -9 --long=27`.
+
+          Join and unpack:
+
+          ```
+          cat userdata-root.img.zst.part-* > userdata-root.img.zst
+          shasum -a 256 -c USERDATA.sha256
+          zstd -d userdata-root.img.zst -o userdata-root.img
+          ```
+
+          `userdata-root.img` is the root image (OS, SystemOS, App and their .vroot tables). Expand it to
+          the full partition geometry with the device repository's `scripts/make-userdata-full.py` before
+          flashing it to userdata.
+          EOF
+          )
+          gh release create "$TAG" -R "${{ github.repository }}" -t "userdata for run ${{ inputs.run_id }}" -n "$BODY" dist/*
+          echo "https://github.com/${{ github.repository }}/releases/download/$TAG/" >> "$GITHUB_STEP_SUMMARY"
