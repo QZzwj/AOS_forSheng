@@ -202,6 +202,13 @@ jobs:
           # exists), so the payload offers "Initialize macOS Data and boot".
           replace_once('"remove" = ["payload.install", "payload.skip_setup_tool", ',
                        '"remove" = ["payload.skip_setup_tool", ')
+          # Keep launchd_job_environment so WindowServer can be given the clear-clip
+          # switch below; the 12 GiB workspace removes the whole table.
+          replace_once('"payload.runtime.appsync", "payload.runtime.launchd_job_environment"]',
+                       '"payload.runtime.appsync"]')
+          path.write_text(text + '\n["os_overrides"."macos-27.3-26C5035r"."payload"."runtime".'
+                        'launchd_job_environment."com.apple.WindowServer"]\n'
+                        'NATIVE_METAL_DISABLE_SYSMEM_CLEAR_CLIP = "1"\n')
           # Direct scanout stays as the board has it (dpu-scanout=2). Turning it off
           # sent every frame through the CPU copy path (copy=8951, flips=0): WindowServer
           # sat at 98% of a core, the panel ran at 60 Hz with tearing and dropped frames,
@@ -223,6 +230,8 @@ jobs:
           ! grep -q '"dpu-scanout=0"' UniXNU-sheng/board.toml
           grep -q '"enable-jobs=com.openssh.sshd"' UniXNU-sheng/board.toml
           grep -q '"gpu-owned-coherent=1"' UniXNU-sheng/board.toml
+          grep -q 'NATIVE_METAL_DISABLE_SYSMEM_CLEAR_CLIP' UniXNU-sheng/board.toml
+          ! grep -q '"payload.runtime.launchd_job_environment"]' UniXNU-sheng/board.toml
 
       - name: Use this unit's own firmware inputs
         working-directory: workspace
