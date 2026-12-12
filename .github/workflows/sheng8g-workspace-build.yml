@@ -210,7 +210,7 @@ jobs:
           # The overlay above drops vm_compression_limit, so the line reads
           # `"ci-mps=0", "fingerprint=1"]` by the time this runs.
           replace_once('"ci-mps=0", ',
-                       '"ci-mps=0", "enable-jobs=com.openssh.sshd", ')
+                       '"ci-mps=0", "enable-jobs=com.openssh.sshd", "gpu-owned-coherent=1", ')
 
           path.write_text(text)
           print('board.toml: macOS memory window set to 6 GiB / no floor / 64 outside ranges')
@@ -222,6 +222,7 @@ jobs:
           grep -n -E 'dpu-scanout|enable-jobs' UniXNU-sheng/board.toml
           ! grep -q '"dpu-scanout=0"' UniXNU-sheng/board.toml
           grep -q '"enable-jobs=com.openssh.sshd"' UniXNU-sheng/board.toml
+          grep -q '"gpu-owned-coherent=1"' UniXNU-sheng/board.toml
 
       - name: Use this unit's own firmware inputs
         working-directory: workspace
