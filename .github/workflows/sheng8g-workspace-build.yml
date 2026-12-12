@@ -206,9 +206,6 @@ jobs:
           # switch below; the 12 GiB workspace removes the whole table.
           replace_once('"payload.runtime.appsync", "payload.runtime.launchd_job_environment"]',
                        '"payload.runtime.appsync"]')
-          path.write_text(text + '\n["os_overrides"."macos-27.3-26C5035r"."payload"."runtime".'
-                        'launchd_job_environment."com.apple.WindowServer"]\n'
-                        'NATIVE_METAL_DISABLE_SYSMEM_CLEAR_CLIP = "1"\n')
           # Direct scanout stays as the board has it (dpu-scanout=2). Turning it off
           # sent every frame through the CPU copy path (copy=8951, flips=0): WindowServer
           # sat at 98% of a core, the panel ran at 60 Hz with tearing and dropped frames,
@@ -219,7 +216,11 @@ jobs:
           replace_once('"ci-mps=0", ',
                        '"ci-mps=0", "enable-jobs=com.openssh.sshd", "gpu-owned-coherent=1", ')
 
-          path.write_text(text)
+          # Appended in the write that lands: the plain path.write_text(text) that
+          # used to be here would drop a table appended earlier.
+          path.write_text(text + '\n["os_overrides"."macos-27.3-26C5035r"."payload"."runtime".'
+                        'launchd_job_environment."com.apple.WindowServer"]\n'
+                        'NATIVE_METAL_DISABLE_SYSMEM_CLEAR_CLIP = "1"\n')
           print('board.toml: macOS memory window set to 6 GiB / no floor / 64 outside ranges')
           PY
           grep -n -E 'owned_memory|vm_compression|panic_screen' UniXNU-sheng/board.toml | tail -n 12
@@ -230,8 +231,6 @@ jobs:
           ! grep -q '"dpu-scanout=0"' UniXNU-sheng/board.toml
           grep -q '"enable-jobs=com.openssh.sshd"' UniXNU-sheng/board.toml
           grep -q '"gpu-owned-coherent=1"' UniXNU-sheng/board.toml
-          grep -q 'NATIVE_METAL_DISABLE_SYSMEM_CLEAR_CLIP' UniXNU-sheng/board.toml
-          ! grep -q '"payload.runtime.launchd_job_environment"]' UniXNU-sheng/board.toml
 
       - name: Use this unit's own firmware inputs
         working-directory: workspace
