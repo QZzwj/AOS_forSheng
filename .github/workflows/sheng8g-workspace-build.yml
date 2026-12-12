@@ -202,13 +202,17 @@ jobs:
           # exists), so the payload offers "Initialize macOS Data and boot".
           replace_once('"remove" = ["payload.install", "payload.skip_setup_tool", ',
                        '"remove" = ["payload.skip_setup_tool", ')
-          # Diagnostic build: the direct scanout fast path flips a root surface that
-          # WindowServer filled with damage-only drawing, so a region it did not redraw
-          # still shows the frame before it (trailing / leftover picture). startDirect()
-          # leaves directOn false when dpu-scanout is below 2, which sends every frame
-          # through the copy path where the layered-scanout forward runs.
-          replace_once('"cpufreq=4", "dpu-scanout=2", ',
-                       '"cpufreq=4", "dpu-scanout=0", ')
+          # Restore the direct scanout fast path. With dpu-scanout=0 every frame went
+          # through the CPU copy path (copy=8951, flips=0), WindowServer sat at 98% of
+          # a core and the panel ran at 60 Hz with tearing and dropped frames, while
+          # the trailing picture stayed. The fast path is not the cause of the trail.
+          replace_once('"cpufreq=4", "dpu-scanout=0", ',
+                       '"cpufreq=4", "dpu-scanout=2", ')
+          # Start sshd at boot so the tablet can be reached without a display.
+          # The 8G overlay already drops vm_compression_limit from this list, so the
+          # line reads `"ci-mps=0", "fingerprint=1"]` by the time this runs.
+          replace_once('"ci-mps=0", ',
+                       '"ci-mps=0", "enable-jobs=com.openssh.sshd", ')
 
           path.write_text(text)
           print('board.toml: macOS memory window set to 6 GiB / no floor / 64 outside ranges')
@@ -217,8 +221,9 @@ jobs:
           ! grep -q '"owned_memory_floor"' UniXNU-sheng/board.toml
           grep -n '"remove"' UniXNU-sheng/board.toml
           ! grep -q '"remove" = \["payload.install", "payload.skip_setup_tool"' UniXNU-sheng/board.toml
-          grep -n 'dpu-scanout' UniXNU-sheng/board.toml
-          ! grep -q '"cpufreq=4", "dpu-scanout=2"' UniXNU-sheng/board.toml
+          grep -n -E 'dpu-scanout|enable-jobs' UniXNU-sheng/board.toml
+          ! grep -q '"cpufreq=4", "dpu-scanout=0"' UniXNU-sheng/board.toml
+          grep -q '"enable-jobs=com.openssh.sshd"' UniXNU-sheng/board.toml
 
       - name: Use this unit's own firmware inputs
         working-directory: workspace
